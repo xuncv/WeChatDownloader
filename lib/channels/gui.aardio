@@ -1,31 +1,38 @@
 import win.ui;
+import win.clip;
 import process;
 import fsys.dlg;
 import win.dlg.message;
 import thread.table;
-import channels.download;
+import channels.mediaLinks;
 namespace channels.gui {};
 
 /*DSG{{*/
-var mainForm = win.form(text="WeChatDownloader · 纯 aardio 版 v3.0";right=959;bottom=440;max=false)
+var mainForm=win.form(text="WeChatDownloader · 视频与直播 v3.1";right=959;bottom=476;max=false)
 mainForm.add(
-    help={cls="static";text="先在 PC 微信打开目标视频并播放，再获取当前视频。";left=18;top=14;right=930;bottom=36;transparent=1;z=1};
-    titleLabel={cls="static";text="标题筛选（可选）";left=18;top=46;right=143;bottom=70;transparent=1;z=2};
-    titleFilter={cls="edit";left=145;top=42;right=744;bottom=70;edge=1;z=3};
-    btnGetLink={cls="button";text="获取当前视频";left=763;top=40;right=940;bottom=74;z=4};
-    current={cls="static";text="当前视频：尚未识别";left=18;top=84;right=940;bottom=124;transparent=1;z=5};
-    edit={cls="edit";left=18;top=130;right=940;bottom=194;edge=1;multiline=1;readonly=1;vscroll=1;z=6};
-    qualityLabel={cls="static";text="下载画质";left=18;top=209;right=89;bottom=235;transparent=1;z=7};
-    quality={cls="combobox";left=94;top=205;right=514;bottom=232;mode="dropdownlist";z=8};
-    verify={cls="checkbox";text="完整解码校验（需 FFmpeg）";left=540;top=205;right=821;bottom=233;checked=1;z=9};
-    btnDownload={cls="button";text="下载并解密";left=18;top=249;right=184;bottom=285;disabled=1;z=10};
-    btnCancel={cls="button";text="取消";left=198;top=249;right=307;bottom=285;disabled=1;z=11};
-    btnOpen={cls="button";text="定位已下载文件";left=323;top=249;right=505;bottom=285;disabled=1;z=12};
-    progress={cls="progress";left=528;top=255;right=940;bottom=279;min=0;max=100;z=13};
-    status={cls="static";text="就绪；采集、算法和下载均由 aardio 实现。";left=18;top=299;right=940;bottom=321;transparent=1;z=14};
-    log={cls="edit";left=18;top=326;right=940;bottom=422;edge=1;multiline=1;readonly=1;vscroll=1;z=15}
+    help={cls="static";text="在 PC 微信打开目标视频并播放，再获取当前视频。";left=18;top=14;right=940;bottom=36;transparent=1;z=1};
+    modeLabel={cls="static";text="模式";left=18;top=46;right=60;bottom=70;transparent=1;z=2};
+    mode={cls="combobox";left=65;top=42;right=190;bottom=70;mode="dropdownlist";z=3};
+    titleLabel={cls="static";text="标题 / 主播（可选）";left=206;top=46;right=345;bottom=70;transparent=1;z=4};
+    titleFilter={cls="edit";left=346;top=42;right=744;bottom=70;edge=1;z=5};
+    btnGetLink={cls="button";text="获取当前视频";left=763;top=40;right=940;bottom=74;z=6};
+    current={cls="static";text="当前视频：尚未识别";left=18;top=84;right=940;bottom=124;transparent=1;z=7};
+    edit={cls="edit";left=18;top=130;right=940;bottom=194;edge=1;multiline=1;readonly=1;vscroll=1;z=8};
+    qualityLabel={cls="static";text="下载画质";left=18;top=209;right=89;bottom=235;transparent=1;z=9};
+    quality={cls="combobox";left=94;top=205;right=514;bottom=232;mode="dropdownlist";z=10};
+    verify={cls="checkbox";text="完整解码校验（需 FFmpeg）";left=540;top=205;right=940;bottom=233;checked=1;z=11};
+    btnDownload={cls="button";text="下载并解密";left=18;top=249;right=184;bottom=285;disabled=1;z=12};
+    btnCancel={cls="button";text="取消";left=198;top=249;right=307;bottom=285;disabled=1;z=13};
+    btnOpen={cls="button";text="定位已下载文件";left=323;top=249;right=505;bottom=285;disabled=1;z=14};
+    btnCopy={cls="button";text="复制链接";left=18;top=292;right=184;bottom=324;disabled=1;z=15};
+    btnPlaylist={cls="button";text="导出直播播放列表";left=198;top=292;right=405;bottom=324;disabled=1;z=16};
+    progress={cls="progress";left=528;top=295;right=940;bottom=319;min=0;max=100;z=17};
+    status={cls="static";text="就绪；视频下载与直播链接共用采集能力。";left=18;top=337;right=940;bottom=359;transparent=1;z=18};
+    log={cls="edit";left=18;top=364;right=940;bottom=458;edge=1;multiline=1;readonly=1;vscroll=1;z=19}
 )
 /*}}*/
+mainForm.mode.items={"普通视频";"直播"};
+mainForm.mode.selIndex=1;
 var msg=win.dlg.message(mainForm);
 var currentMedia;
 var operation;
@@ -33,50 +40,89 @@ var sequence=0;
 var closing=false;
 var lastOutput;
 var lastDirectory=fsys.getSpecial(0x5);
+var liveMode=function(){return mainForm.mode.selIndex==2;}
 var appendLog=function(text){
     if(!#text)return;
     text=string.replace(tostring(text),'\r\n','\n');
     text=string.replace(text,'\n','\r\n');
     mainForm.log.appendText(text+'\r\n');
 }
+var applyModeText=function(){
+    if(liveMode()){
+        mainForm.help.text="在 PC 微信打开直播间；获取后可复制链接、导出播放列表或录制。";
+        mainForm.btnGetLink.text="获取当前直播";
+        mainForm.btnDownload.text="开始录制";
+        mainForm.qualityLabel.text="播放线路";
+        mainForm.verify.text="直播录制需要 FFmpeg；停止后保存文件";
+    }
+    else{
+        mainForm.help.text="在 PC 微信打开目标视频并播放，再获取当前视频。";
+        mainForm.btnGetLink.text="获取当前视频";
+        mainForm.btnDownload.text="下载并解密";
+        mainForm.qualityLabel.text="下载画质";
+        mainForm.verify.text="完整解码校验（需 FFmpeg）";
+    }
+}
 var setBusy=function(busy){
+    mainForm.mode.disabled=busy;
     mainForm.btnGetLink.disabled=busy;
     mainForm.titleFilter.disabled=busy;
     mainForm.quality.disabled=busy;
-    mainForm.verify.disabled=busy;
+    mainForm.verify.disabled=busy || liveMode();
     mainForm.btnDownload.disabled=busy || !currentMedia;
+    mainForm.btnCopy.disabled=busy || !currentMedia;
+    mainForm.btnPlaylist.disabled=busy || !currentMedia || currentMedia.type!="live";
     mainForm.btnCancel.disabled=!busy;
+    mainForm.btnCancel.text="取消";
+    if(operation && operation.kind=="record")mainForm.btnCancel.text="停止录制";
+}
+var clearMedia=function(){
+    currentMedia=null;
+    mainForm.edit.text="";
+    mainForm.quality.items={};
+    mainForm.progress.pos=0;
+    mainForm.current.text=liveMode() ? "当前直播：尚未识别" : "当前视频：尚未识别";
+    setBusy(false);
+}
+var selectedSpec=function(){
+    if(!currentMedia)return "";
+    var quality=currentMedia.qualities[mainForm.quality.selIndex];
+    return quality ? quality.id : "";
 }
 var updateUrl=function(){
     if(!currentMedia)return;
-    var quality=currentMedia.qualities[mainForm.quality.selIndex];
-    // The download module applies only this quality selector to the raw URL.
-    mainForm.edit.text=channels.download.withQuality(currentMedia.url,quality ? quality.id : "");
+    mainForm.edit.text=channels.mediaLinks.selectedUrl(currentMedia,selectedSpec());
 }
 mainForm.quality.onSelChange=updateUrl;
+var renderMedia=function(data){
+    if(type(data)!="table" || type(data.qualities)!="table" || !#data.qualities)error("媒体记录缺少可选线路");
+    currentMedia=data;
+    mainForm.mode.selIndex=data.type=="live" ? 2 : 1;
+    applyModeText();
+    var labels={};
+    for(i=1;#data.qualities;1)table.push(labels,data.qualities[i].label);
+    mainForm.quality.items=labels;
+    mainForm.quality.selIndex=(data.bestIndex:0)+1;
+    if(mainForm.quality.selIndex<1 || mainForm.quality.selIndex>#labels)mainForm.quality.selIndex=1;
+    mainForm.current.text=(data.type=="live" ? "当前直播：" : "当前视频：")+data.description;
+    mainForm.status.text=data.type=="live" ? "直播链接已就绪，可复制、导出或开始录制。" : "识别完成，地址与解密参数已就绪。";
+    updateUrl();
+}
 var finishOperation=function(kind,data,info,failure,cancelled){
     operation=null;
-    if(cancelled)mainForm.status.text="任务已取消。";
-    elseif(failure){
+    if(failure && (kind=="record" || !cancelled)){
         appendLog("错误："+tostring(failure));
         mainForm.status.text="操作未完成，请查看下方日志。";
-        if(kind=="capture")mainForm.current.text="当前视频：未识别；可填写准确标题后重试。";
+        if(kind=="capture")mainForm.current.text="当前媒体：未识别；可填写准确标题或主播后重试。";
     }
-    elseif(kind=="capture"){
-        currentMedia=data;
-        var labels={};
-        for(i=1;#data.qualities;1)table.push(labels,data.qualities[i].label);
-        mainForm.quality.items=labels;
-        mainForm.quality.selIndex=(data.bestIndex:0)+1;
-        mainForm.current.text="当前视频："+data.description;
-        mainForm.status.text="识别完成，地址与解密参数已就绪。";
-        updateUrl();
-    }
+    elseif(cancelled)mainForm.status.text="任务已取消。";
+    elseif(kind=="capture")renderMedia(data);
     else{
         lastOutput=data;
         mainForm.btnOpen.disabled=false;
         mainForm.progress.pos=100;
-        mainForm.status.text=info.fullDecodeVerified ? "下载完成，完整视频校验通过。" : "下载完成，已执行文件头检查。";
+        if(kind=="record")mainForm.status.text=info.stopped ? "录制已停止，文件已保存。" : "直播录制结束，文件已保存。";
+        else mainForm.status.text=info.fullDecodeVerified ? "下载完成，完整视频校验通过。" : "下载完成，已执行文件头检查。";
     }
     setBusy(false);
     if(closing)mainForm.close();
@@ -89,79 +135,128 @@ var startOperation=function(kind,args){
     var logName=cancelName+"-log";
     var resultName=cancelName+"-result";
     var progressName=cancelName+"-progress";
-    thread.set(resultName,null);thread.set(progressName,0);
+    thread.set(resultName,null);thread.set(progressName,null);
     operation={cancelName=cancelName;kind=kind;resultName=resultName;progressName=progressName;queue=thread.table(logName,true)};
     mainForm.progress.pos=0;
-    mainForm.status.text=kind=="capture" ? "正在识别当前视频……" : "正在下载并解密……";
+    mainForm.status.text="正在获取媒体信息……";
+    if(kind=="download")mainForm.status.text="正在下载并解密……";
+    if(kind=="record")mainForm.status.text="正在启动直播录制……";
     setBusy(true);
-    operation.handle=thread.create(function(cancelName,logName,resultName,progressName,kind,args){
+    var handle,createReason=thread.create(function(cancelName,logName,resultName,progressName,kind,args){
         var result,info,failure;
         try{
             import thread.table;
             var queue=thread.table(logName);
-            import channels.capture;
-            import channels.download;
             var cancelCheck=function(){return thread.get(cancelName);}
             var logCallback=function(line){queue.push(tostring(line));}
-            var progressCallback=function(percent){thread.set(progressName,percent);}
+            var progressCallback=function(percent,bytes,elapsed){thread.set(progressName,{percent=percent;bytes=bytes;elapsed=elapsed});}
             if(kind=="capture"){
                 var reason;
-                result,reason=channels.capture.run(args.title,cancelCheck,logCallback);
+                if(args.type=="live"){
+                    import channels.liveCapture;
+                    result,reason=channels.liveCapture.run(args.title,cancelCheck,logCallback);
+                }
+                else{
+                    import channels.capture;
+                    result,reason=channels.capture.run(args.title,cancelCheck,logCallback);
+                }
                 if(!result)error(reason:"未取得媒体参数");
             }
-            else result,info=channels.download.run(args.media,args.output,args.spec,args.verify,cancelCheck,logCallback,progressCallback);
+            elseif(kind=="record"){
+                import channels.liveRecord;
+                result,info=channels.liveRecord.run(args.media,args.output,args.spec,cancelCheck,logCallback,progressCallback);
+            }
+            else{
+                import channels.download;
+                result,info=channels.download.run(args.media,args.output,args.spec,args.verify,cancelCheck,logCallback,progressCallback);
+            }
         }
         catch(e){failure=tostring(e);}
-        thread.set(resultName,{done=true;data=result;info=info;failure=failure;cancelled=!!thread.get(cancelName)});
+        var cancelled=!!thread.get(cancelName);
+        if(kind=="record" && result)cancelled=false;
+        thread.set(resultName,{done=true;data=result;info=info;failure=failure;cancelled=cancelled});
     },cancelName,logName,resultName,progressName,kind,args);
+    if(!handle){finishOperation(kind,null,null,createReason:"创建工作线程失败",false);return;}
+    operation.handle=handle;
 }
-mainForm.setInterval(function(){
-    if(!operation)return;
-    var op=operation;
+var drainLogs=function(op){
     for(i=1;200){
         if(!op.queue.length)break;
         var line=op.queue.shift();
         if(line!==null)appendLog(line);
     }
-    var percent=thread.get(op.progressName);
-    if(percent!==null)mainForm.progress.pos=percent;
+}
+mainForm.setInterval(function(){
+    if(!operation)return;
+    var op=operation;
+    drainLogs(op);
+    var progress=thread.get(op.progressName);
+    if(progress){
+        if(progress.percent!==null)mainForm.progress.pos=progress.percent;
+        if(op.kind=="record" && !thread.get(op.cancelName)){
+            mainForm.status.text="正在录制："+tostring(progress.bytes:0)+" 字节，"+tostring(progress.elapsed:0)+" 秒；点击停止录制保存。";
+        }
+    }
     var state=thread.get(op.resultName);
     if(thread.stillActive(op.handle))return;
+    drainLogs(op);
     raw.closeHandle(op.handle);
-    if(!state || !state.done)state={failure="工作线程已结束，请重新获取视频。";cancelled=!!thread.get(op.cancelName)};
+    if(!state || !state.done)state={failure="工作线程已结束，请重新获取媒体信息。";cancelled=!!thread.get(op.cancelName)};
     thread.set(op.cancelName,null);thread.set(op.resultName,null);thread.set(op.progressName,null);
-    op.queue.clear();
+    op.queue.release();
     finishOperation(op.kind,state.data,state.info,state.failure,state.cancelled);
 },100);
-
 var requestCancel=function(){
     if(!operation)return;
     thread.set(operation.cancelName,true);
     mainForm.btnCancel.disabled=true;
-    mainForm.status.text="正在取消任务……";
+    mainForm.status.text=operation.kind=="record" ? "正在停止录制并保存文件……" : "正在取消任务……";
 }
 mainForm.btnCancel.oncommand=requestCancel;
+mainForm.mode.onSelChange=function(){
+    if(operation)return;
+    applyModeText();clearMedia();
+    mainForm.status.text=liveMode() ? "直播模式：打开直播间后获取链接。" : "视频模式：打开视频后获取。";
+}
 mainForm.btnGetLink.oncommand=function(){
     if(operation)return;
-    currentMedia=null;
-    mainForm.edit.text="";
-    mainForm.current.text="当前视频：正在识别";
-    mainForm.quality.items={};
+    clearMedia();
+    mainForm.current.text=liveMode() ? "当前直播：正在识别" : "当前视频：正在识别";
     mainForm.log.text="";
-    mainForm.btnDownload.disabled=true;
-    startOperation("capture",{title=string.trim(mainForm.titleFilter.text)});
+    startOperation("capture",{title=string.trim(mainForm.titleFilter.text);type=liveMode() ? "live" : "video"});
 }
 mainForm.btnDownload.oncommand=function(){
     if(operation || !currentMedia)return;
-    var quality=currentMedia.qualities[mainForm.quality.selIndex];
-    var output=fsys.dlg.save("MP4 视频|*.mp4|","保存解密后的视频",lastDirectory,mainForm.hwnd,0x8,currentMedia.filename:"视频号.mp4");
+    var isLive=currentMedia.type=="live";
+    var filter=isLive ? "Matroska 视频|*.mkv|" : "MP4 视频|*.mp4|";
+    var caption=isLive ? "保存直播录制文件" : "保存解密后的视频";
+    var suggested=currentMedia.filename;
+    if(!#suggested)suggested=isLive ? "视频号直播.mkv" : "视频号.mp4";
+    var output=fsys.dlg.save(filter,caption,lastDirectory,mainForm.hwnd,0x8,suggested);
     if(!output)return;
     if(io.exist(output)){msg.warn("该文件已存在，请选择新的文件名。");return;}
     lastDirectory=io.splitpath(output).dir;
-    appendLog("开始下载……");
-    startOperation("download",{media=currentMedia;output=output;spec=quality ? quality.id : "";verify=mainForm.verify.checked});
+    appendLog(isLive ? "开始录制；点击停止录制后保存。" : "开始下载……");
+    startOperation(isLive ? "record" : "download",{media=currentMedia;output=output;spec=selectedSpec();verify=mainForm.verify.checked});
+}
+mainForm.btnCopy.oncommand=function(){
+    if(operation || !currentMedia)return;
+    if(win.clip.write(channels.mediaLinks.selectedUrl(currentMedia,selectedSpec())))mainForm.status.text="完整地址已复制，签名参数保持原样。";
+    else mainForm.status.text="复制失败，请重试。";
+}
+mainForm.btnPlaylist.oncommand=function(){
+    if(operation || !currentMedia || currentMedia.type!="live")return;
+    var output=fsys.dlg.save("播放列表|*.m3u|","导出直播播放列表",lastDirectory,mainForm.hwnd,0x8,"视频号直播.m3u");
+    if(!output)return;
+    try{
+        channels.mediaLinks.savePlaylist(currentMedia,output,selectedSpec());
+        mainForm.status.text="直播播放列表已导出。";
+        appendLog("播放列表已保存："+output);
+    }
+    catch(e){appendLog("错误："+tostring(e));mainForm.status.text="导出未完成，请查看日志。";}
 }
 mainForm.btnOpen.oncommand=function(){if(lastOutput && io.exist(lastOutput))process.exploreSelect(lastOutput);}
 mainForm.onClose=function(){if(operation){closing=true;requestCancel();return false;}}
 channels.gui.form=mainForm;
+channels.gui.loadMedia=function(media){if(operation)return false;renderMedia(media);setBusy(false);return true;}
 mainForm.show();

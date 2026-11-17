@@ -54,6 +54,16 @@ namespace channels.capture_uia;
 
 debug = false;
 
+var liveDocumentAnchor=function(name){
+    if(type(name)!="string")return;
+    var suffix="的直播";
+    if(#name<=#suffix || ..string.slice(name,#name-#suffix+1)!=suffix)return;
+    var anchor=..string.trim(..string.slice(name,1,#name-#suffix));
+    if(!#anchor)return;
+    return anchor;
+}
+_liveDocumentAnchor=liveDocumentAnchor;
+
 var property = function(element,id){
     var value = ..com.Variant();
     var hr = element.GetCurrentPropertyValue(id,value);
@@ -61,7 +71,7 @@ var property = function(element,id){
     return value.value;
 }
 
-inspect = function(hwnd,bounds,cancelCheck){
+inspect = function(hwnd,bounds,cancelCheck,desiredType){
     var automation,root,condition,array;
     var result,reason;
     try{
@@ -81,6 +91,7 @@ inspect = function(hwnd,bounds,cancelCheck){
         if(hr < 0) error("读取元素数量失败");
         count = ..math.min(count,2000);
         var isChannels = false;
+        var liveAuthor="";
         var items = {};
         var debugItems = {};
         for(i=0;count-1;1){
@@ -92,8 +103,18 @@ inspect = function(hwnd,bounds,cancelCheck){
             try{
                 var controlType = property(element,30003);
                 var name = property(element,30005);
-                if(controlType==50030 && name=="视频号") isChannels = true;
-                if(controlType==50020 && type(name)=="string" && #name){
+                if(controlType==50030){
+                    if(desiredType=="live"){
+                        var anchor=liveDocumentAnchor(name);
+                        if(anchor){
+                            var offscreen=property(element,30022);
+                            var hidden=(offscreen===true)||(type(offscreen)=="number" && offscreen!=0);
+                            if(!hidden){isChannels=true;if(!#liveAuthor)liveAuthor=anchor;}
+                        }
+                    }
+                    elseif(name=="视频号")isChannels=true;
+                }
+                if(desiredType!="live" && controlType==50020 && type(name)=="string" && #name){
                     var offscreen = property(element,30022);
                     var rect = property(element,30001);
                     var hidden=(offscreen===true) || (type(offscreen)=="number" && offscreen!=0);
@@ -117,15 +138,22 @@ inspect = function(hwnd,bounds,cancelCheck){
             }
             ..com.Release(element);
         }
-        if(!isChannels) error("当前浏览窗口不是视频号页面");
-        result = {isChannels=true;title="";author=""};
-        if(debug) result.debug={nodeCount=count;visibleTextCount=#items;texts=debugItems};
-        for(i=1;#items;1){
-            var name = items[i].name;
-            if(#name>=12 && ..tonumber(name)===null){
-                result.title = name;
-                if(items[i+1] && ..string.len(items[i+1].name)<40) result.author = items[i+1].name;
-                break;
+        if(desiredType=="live"){
+            if(!isChannels || !#liveAuthor)error("当前浏览窗口不是视频号直播页面");
+            result={isChannels=true;type="live";title=liveAuthor;author=liveAuthor};
+            if(debug)result.debug={nodeCount=count;liveDocument=liveAuthor};
+        }
+        else{
+            if(!isChannels) error("当前浏览窗口不是视频号页面");
+            result = {isChannels=true;title="";author=""};
+            if(debug) result.debug={nodeCount=count;visibleTextCount=#items;texts=debugItems};
+            for(i=1;#items;1){
+                var name = items[i].name;
+                if(#name>=12 && ..tonumber(name)===null){
+                    result.title = name;
+                    if(items[i+1] && ..string.len(items[i+1].name)<40) result.author = items[i+1].name;
+                    break;
+                }
             }
         }
     }

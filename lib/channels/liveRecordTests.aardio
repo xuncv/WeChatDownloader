@@ -1,0 +1,80 @@
+import channels.liveRecord;
+
+namespace channels.liveRecordTests {
+    run=function(){
+        var r=..channels.liveRecord;var checks=0;
+        var expect=function(condition,message){if(!condition)error("liveRecord regression: "+message,2);checks++;}
+        var mustThrow=function(fn,message){var thrown=false;try{fn();}catch(e){thrown=true;}expect(thrown,message);}
+        var raw="https://example.test/live.flv?sig=A%2fb+%2F&token=x%3Dy%26z&&empty=&order=2&order=1#fragment";
+        var alternate="https://cdn.example.test/alternate.m3u8?txSecret=SYNTHETIC_ONLY&txTime=1234&empty=&raw=%2f+%2F";
+        var media={type="live";url=raw;bestIndex=1;qualities={{id="first";label="first";url=raw;format="flv"};{id="second";label="second";url=alternate;format="hls"}}};
+        expect(r.validateUrl(raw)===raw,"URL bytes changed during validation");
+        expect(r.selectUrl(media,null)===raw,"null spec did not use media.url");
+        expect(r.selectUrl(media,"")===raw,"empty spec incorrectly used bestIndex");
+        expect(r.selectUrl(media,"first")===raw,"first quality address changed");
+        expect(r.selectUrl(media,"second")===alternate,"selected quality did not use exact URL");
+        expect(r.validateUrl("HTTP://example.test/live?x=@y")==="HTTP://example.test/live?x=@y","case/query authority check");
+        mustThrow(function(){r.selectUrl(media,"missing");},"unknown spec accepted");
+        mustThrow(function(){r.selectUrl(media,2);},"numeric spec accepted");
+        mustThrow(function(){r.selectUrl({type="video";url=raw},"");},"short video accepted");
+        mustThrow(function(){r.selectUrl({url=raw},"");},"missing type accepted");
+        mustThrow(function(){r.selectUrl(null,"");},"null media accepted");
+        mustThrow(function(){r.selectUrl({type="live";url=raw;qualities={{id="same";url=raw};{id="same";url=alternate}}},"same");},"duplicate quality IDs accepted");
+        mustThrow(function(){r.selectUrl({type="live";url=raw;qualities={{id="bad";url="file:///C:/test"}}},"bad");},"selected non-HTTP URL accepted");
+        for(i,invalid in {"file:///C:/test";"rtmp://example.test/live";"ftp://example.test/a";"example.test/live";"https:///missing-host";"https://user:password@example.test/live";"https://@example.test/live";"https://example.test/a b"}){
+            mustThrow(function(){r.validateUrl(invalid);},"invalid scheme/authority/space accepted");
+        }
+        for(i,ch in {0;1;9;10;13;31;127}){
+            var bad=..string.concat("https://example.test/live?value=",..string.char(ch),"x");
+            mustThrow(function(){r.validateUrl(bad);},"URL control byte accepted");
+        }
+        expect(r.validateMaxSeconds(null)===null,"null maxSeconds gained a timeout");
+        expect(r.validateMaxSeconds(0.25)==0.25,"fractional finite duration changed");
+        expect(r.validateMaxSeconds(120)==120,"positive duration changed");
+        for(i,invalid in {0;-1;"2";false;1e100})mustThrow(function(){r.validateMaxSeconds(invalid);},"invalid maxSeconds accepted");
+        expect(r.validateStopCheck(null),"null stop callback rejected");
+        expect(r.checkStop(null)===false,"missing stop callback should be false");
+        expect(r.checkStop(function(){return null;})===false,"null stop state should be false");
+        expect(r.checkStop(function(){return false;})===false,"false stop state changed");
+        expect(r.checkStop(function(){return true;})===true,"true stop state changed");
+        mustThrow(function(){r.validateStopCheck(true);},"boolean stop callback accepted");
+        mustThrow(function(){r.checkStop(function(){return "true";});},"string stop result accepted");
+        mustThrow(function(){r.checkStop(function(){return 1;});},"numeric stop result accepted");
+        var candidate=..io.joinpath(..io._exedir,"live-record-prestop-"+..string.random(24)+".mkv");
+        mustThrow(function(){r.run(media,candidate,"",function(){return true;});},"pre-start stop did not cancel");
+        expect(!..io.exist(candidate),"pre-start stop created output");
+        mustThrow(function(){r.validateOutputPath(..io._exepath);},"existing output path accepted");
+        mustThrow(function(){r.validateOutputPath(..string.concat(candidate,..string.char(0)));},"output control byte accepted");
+        mustThrow(function(){r.validateOutputPath(candidate+".mp4");},"misleading non-MKV output accepted");
+        var defaultPath=..io.joinpath(..io._exedir,"live-record-default-"+..string.random(24));
+        expect(r.validateOutputPath(defaultPath)==defaultPath+".mkv","default MKV extension missing");
+        var args=r.buildArguments(raw,candidate,null);var inputIndex;var hasStdin=false;var hasNoStdin=false;var hasDuration=false;var hasMatroska=false;
+        for(i=1;#args;1){if(args[i]=="-i")inputIndex=i;if(args[i]=="-stdin")hasStdin=true;if(args[i]=="-nostdin")hasNoStdin=true;if(args[i]=="-t")hasDuration=true;if(args[i]=="matroska")hasMatroska=true;}
+        expect(args[inputIndex+1]===raw,"process argv changed signed URL");
+        expect(hasStdin && !hasNoStdin,"interactive q stop disabled");
+        expect(!hasDuration,"unlimited recording gained a default time limit");
+        expect(hasMatroska && args[#args]===candidate,"explicit container/private temp output missing");
+        var limited=r.buildArguments(alternate,candidate,1.5);var limit;
+        for(i=1;#limited;1){if(limited[i]=="-t")limit=..tonumber(limited[i+1]);}
+        expect(limit==1.5,"test/CLI duration was not passed to FFmpeg");
+        var progress=r.newProgress();
+        r.consumeProgress(progress,"fra");
+        r.consumeProgress(progress,'me=2\nout_time_us=500000\ntotal_size=4096\nprogress=end\n');
+        expect(progress.frames==2 && progress.outTimeUs==500000 && progress.reportedBytes==4096 && progress.endSeen,"split progress parsing failed");
+        r.consumeProgress(progress,'frame=1\nout_time_ms=250000\n');
+        expect(progress.frames==2 && progress.outTimeUs==500000,"progress counters went backwards");
+        var ebml='\x1a\x45\xdf\xa3';
+        expect(r.validMatroska(ebml),"Matroska signature rejected");
+        expect(!r.validMatroska("FLV"),"non-Matroska header accepted");
+        mustThrow(function(){r.validateRecorded(1,500,ebml,10,1000);},"abnormal child exit accepted");
+        mustThrow(function(){r.validateRecorded(0,0,ebml,10,1000);},"empty recording accepted");
+        mustThrow(function(){r.validateRecorded(0,500,ebml,0,0);},"header-only recording accepted");
+        mustThrow(function(){r.validateRecorded(0,500,"FLV",10,1000);},"wrong container accepted");
+        expect(r.validateRecorded(0,500,ebml,1,0),"recorded video packet rejected");
+        expect(r.validateRecorded(0,500,ebml,0,1000),"recorded audio time rejected");
+        var redacted=r.redactLog("Input '"+raw+"' failed; token=DO_NOT_LOG txSecret=SYNTHETIC",raw);
+        expect(!..string.indexOf(redacted,raw) && !..string.indexOf(redacted,"DO_NOT_LOG") && !..string.indexOf(redacted,"SYNTHETIC"),"signature leaked in error log");
+        expect(..string.indexOf(redacted,"failed")!==null,"redaction discarded useful error text");
+        return {ok=true;checks=checks;name="channels.liveRecord pure regressions"};
+    }
+}

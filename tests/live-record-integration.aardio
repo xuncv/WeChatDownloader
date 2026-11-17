@@ -1,0 +1,2 @@
+import channels.liveRecordIntegrationTests;
+return channels.liveRecordIntegrationTests.run;

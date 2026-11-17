@@ -1,0 +1,5 @@
+/validation/
+/config/
+/build_error_log.txt
+__pycache__/
+*.part

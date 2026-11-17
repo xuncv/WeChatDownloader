@@ -1,0 +1,46 @@
+// Shared link selection and playlist export. Signed query bytes stay unchanged.
+import channels.download;
+import fsys.file;
+
+namespace channels.mediaLinks;
+
+selectedUrl=function(media,spec){
+    if(type(media)!="table")error("请先获取媒体信息",2);
+    if(media.type!="live")return ..channels.download.withQuality(media.url,spec);
+    if(spec===null || spec==="")return media.url;
+    var options=media.qualities;
+    if(type(options)=="table"){
+        for(i=1;#options;1){
+            if(options[i].id==spec)return options[i].url;
+        }
+    }
+    error("直播线路已失效，请重新获取",2);
+}
+
+playlist=function(media,spec){
+    if(type(media)!="table" || media.type!="live")error("播放列表仅用于直播",2);
+    var url=selectedUrl(media,spec);
+    if(type(url)!="string" || !#url)error("缺少直播地址",2);
+    for(i=1;#url;1){if(url[i]<32 || url[i]==127)error("直播地址含控制字符",2);}
+    var title=media.description;
+    if(!#title)title=media.author;
+    if(!#title)title="视频号直播";
+    title=..string.replace(title,'\r'," ");
+    title=..string.replace(title,'\n'," ");
+    return ..string.concat('#EXTM3U\r\n#EXTINF:-1,',title,'\r\n',url,'\r\n');
+}
+
+savePlaylist=function(media,path,spec){
+    var data=playlist(media,spec);
+    path=..io.fullpath(path);
+    var file=..fsys.file(path,0x40000000,0,1,0x80); // CREATE_NEW, never overwrite.
+    if(!file)error("创建播放列表失败，请选择新的文件名",2);
+    var failure;
+    try{
+        if(file.writeBuffer(data,#data)!=#data || !file.flush())error("写入播放列表失败");
+    }
+    catch(e){failure=e;}
+    file.close();
+    if(failure){..io.remove(path);error(failure,2);}
+    return path;
+}

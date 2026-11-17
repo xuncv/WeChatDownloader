@@ -1,0 +1,65 @@
+// Compiled integration runner; fixtures are provided by tests/live-record-server.py.
+import channels.liveRecord;
+import fsys;
+import fsys.file;
+namespace channels.liveRecordIntegrationTests;
+var channels=..channels;
+var io=..io;
+var fsys=..fsys;
+var time=..time;
+var table=..table;
+var raw=..raw;
+var string=..string;
+run=function(baseUrl,outputDir){
+    if(type(baseUrl)!="string" || !#baseUrl)error("Provide fixture baseUrl",2);
+    if(type(outputDir)!="string" || !#outputDir)error("Provide a fresh output directory",2);
+    outputDir=io.fullpath(outputDir);
+    if(!io.exist(outputDir))fsys.createDir(outputDir);
+    var r=channels.liveRecord;var rows={};var checks=0;
+    var expect=function(condition,message){if(!condition)error("liveRecord integration: "+message,2);checks++;}
+    var pathFor=function(name){var path=io.joinpath(outputDir,name+".mkv");if(io.exist(path))error("Fresh output required: "+name,2);return path;}
+    var mediaFor=function(endpoint){
+        return {type="live";url=baseUrl+endpoint+"?sig=A%2fb+%2F&token=DO_NOT_LOG_SYNTHETIC&&empty=";qualities={{id="selected";label="selected";url=baseUrl+endpoint+"?sig=A%2fb+%2F&token=DO_NOT_LOG_SYNTHETIC&&empty=";format="flv"}};bestIndex=0};
+    }
+    var confirm=function(name,path,info,stopped){
+        expect(io.exist(path)!==null,"output missing: "+name);
+        expect(info.bytes==io.getSize(path) && info.bytes>64,"output bytes mismatch: "+name);
+        expect(info.path==path && info.stopped===stopped && info.ended===!stopped,"stop/end contract: "+name);
+        expect(info.verification=="recorded" && info.fullDecodeVerified===false,"verification contract: "+name);
+        expect(info.elapsedSeconds>=0,"elapsed seconds invalid: "+name);
+        table.push(rows,{name=name;ok=true;path=path;info=info});
+    }
+    var path=pathFor("finite");
+    var out,info=r.run(mediaFor("/finite"),path,"",null);
+    confirm("finite",out,info,false);
+    path=pathFor("duration");
+    out,info=r.run(mediaFor("/live"),path,"selected",null,null,null,1.25);
+    confirm("duration",out,info,false);
+    path=pathFor("stopped");
+    var started=time.tick();var calls=0;var invalidPercent=false;
+    out,info=r.run(mediaFor("/live"),path,"selected",function(){return time.tick()-started>=3500;},null,function(percent,bytes,elapsed){calls++;if(percent!==null)invalidPercent=true;});
+    confirm("stopped",out,info,true);
+    expect(calls>0 && !invalidPercent,"live progress must use null percent");
+    path=pathFor("prestop");
+    var caught;
+    try{r.run(mediaFor("/live"),path,"",function(){return true;});}catch(e){caught=tostring(e);}
+    expect(!!caught && !io.exist(path),"pre-start stop created an output");
+    table.push(rows,{name="prestop";ok=true});
+    path=pathFor("existing");
+    var sentinel='KEEP';var file=fsys.file(path,"w");
+    if(!file)error("Create output sentinel failed");
+    file.writeBuffer(sentinel,#sentinel);file.close();
+    caught=null;
+    try{r.run(mediaFor("/live"),path,"",null,null,null,1);}catch(e){caught=tostring(e);}
+    file=fsys.file(path,"r");var buffer=raw.buffer(4);var count=file.readBuffer(buffer,4);file.close();
+    expect(!!caught && count==4 && raw.tostring(buffer,1,count)==sentinel,"existing output was overwritten");
+    table.push(rows,{name="existing";ok=true});
+    for(i,endpoint in {"empty";"error"}){
+        path=pathFor(endpoint);caught=null;
+        try{r.run(mediaFor("/"+endpoint),path,"",null,null,null,1);}catch(e){caught=tostring(e);}
+        expect(!!caught && !io.exist(path),"failed endpoint was published: "+endpoint);
+        expect(!string.indexOf(caught,"DO_NOT_LOG_SYNTHETIC") && !string.indexOf(caught,"sig=A%2fb"),"signed URL leaked in exception: "+endpoint);
+        table.push(rows,{name=endpoint;ok=true});
+    }
+    return {ok=true;checks=checks;cases=#rows;results=rows;outputDir=outputDir};
+}

@@ -1,0 +1,289 @@
+// Live recording: HTTP(S) input -> Matroska stream copy through one owned FFmpeg.
+// Run on a worker thread. stopCheck=true is a NORMAL stop, not discard/cancel.
+import inet.url;
+import fsys;
+import fsys.file;
+import process.popen;
+import process.job.limitKill;
+
+namespace channels.liveRecord {
+    var moveNoReplace=::Kernel32.api("MoveFileExW","bool(ustring,ustring,INT)");
+    var peekPipe=::Kernel32.api("PeekNamedPipe","bool(pointer,pointer,INT,pointer,struct &available,pointer)");
+    var readPipe=::Kernel32.api("ReadFile","bool(pointer,pointer,INT,struct &read,pointer)");
+    var maxLogBytes=4096;
+    var stopWaitMs=10000;
+
+    var hasControl=function(text,rejectSpace=false){
+        for(i=1;#text;1){
+            var ch=text[i];
+            if(ch<32 || ch==127 || (rejectSpace && ch==32)) return true;
+        }
+        return false;
+    }
+    // Return the ORIGINAL string; parsing is validation only, never URL rewriting.
+    validateUrl=function(url){
+        if(type(url)!="string" || !#url || #url>32768 || hasControl(url,true)) error("直播地址须为无控制符的完整 HTTP/HTTPS URL",2);
+        var lower=..string.lower(url);
+        var prefix;
+        if(..string.startsWith(lower,"https://")) prefix=9;
+        elseif(..string.startsWith(lower,"http://")) prefix=8;
+        else error("直播录制只接受 HTTP/HTTPS 地址",2);
+        var authorityEnd=#url+1;
+        for(i=prefix;#url;1){if(url[i]==47 || url[i]==63 || url[i]==35){authorityEnd=i;break;}}
+        var authority=..string.slice(url,prefix,authorityEnd-1,false);
+        if(!#authority || ..string.indexOf(authority,"@")) error("直播地址不接受 userinfo",2);
+        var parsed=..inet.url.split(url);
+        if(!parsed || !#parsed.host || #parsed.user || #parsed.password) error("直播地址缺少有效主机或包含 userinfo",2);
+        return url;
+    }
+    selectUrl=function(media,spec){
+        if(type(media)!="table" || media.type!="live") error("直播录制需要 type='live' 的媒体参数",2);
+        if(spec!==null && type(spec)!="string") error("直播画质标识须为字符串",2);
+        if(spec===null || spec==="") return validateUrl(media.url);
+        if(hasControl(spec) || #spec>256) error("直播画质标识格式错误",2);
+        if(type(media.qualities)!="table") error("直播媒体未提供可选画质",2);
+        var selected;
+        for(i=1;#media.qualities;1){
+            var q=media.qualities[i];
+            if(type(q)=="table" && q.id===spec){
+                if(selected!==null) error("直播画质标识重复，未选择不确定的流地址",2);
+                selected=q;
+            }
+        }
+        if(selected===null) error("未找到所选直播画质，请重新获取直播参数",2);
+        return validateUrl(selected.url);
+    }
+    validateMaxSeconds=function(value){
+        if(value===null) return null;
+        if(type(value)!="number" || value!=value || value<=0 || value>2147483647) error("录制时长须为正数且不大于 2147483647 秒",2);
+        return value;
+    }
+    validateStopCheck=function(callback){
+        if(callback!==null && type(callback)!="function") error("停止检查须为函数或 null",2);
+        return true;
+    }
+    checkStop=function(callback){
+        validateStopCheck(callback);
+        if(!callback) return false;
+        var stopped=callback();
+        if(stopped!==null && stopped!==false && stopped!==true) error("停止检查函数须返回 true、false 或 null",2);
+        return stopped===true;
+    }
+    validateOutputPath=function(outPath){
+        if(type(outPath)!="string" || !#outPath || hasControl(outPath)) error("请选择新的 MKV 录制文件",2);
+        outPath=..io.fullpath(outPath);
+        if(..io.exist(outPath)) error("目标文件已存在，请选择新的文件名。",2);
+        var part=..io.splitpath(outPath);
+        if(!#part.ext) outPath=outPath+".mkv";
+        elseif(..string.lower(part.ext)!=".mkv") error("直播录制请选择 .mkv 文件",2);
+        if(..io.exist(outPath)) error("目标文件已存在，请选择新的文件名。",2);
+        return outPath;
+    }
+    validateArguments=function(media,outPath,spec,stopCheck,maxSeconds){
+        var url=selectUrl(media,spec);
+        var path=validateOutputPath(outPath);
+        validateStopCheck(stopCheck);
+        validateMaxSeconds(maxSeconds);
+        return {url=url;path=path;spec=spec:"";maxSeconds=maxSeconds};
+    }
+    // Used only as a process argv array, never concatenated into a shell command.
+    buildArguments=function(url,tempPath,maxSeconds){
+        validateUrl(url);validateMaxSeconds(maxSeconds);
+        if(type(tempPath)!="string" || !#tempPath || hasControl(tempPath)) error("录制临时路径无效",2);
+        var args={"-hide_banner";"-loglevel";"warning";"-nostats";"-stdin";"-stats_period";"1";"-progress";"pipe:1";"-rw_timeout";"10000000";"-analyzeduration";"1000000";"-probesize";"1048576";"-i";url;"-map";"0:v?";"-map";"0:a?";"-c";"copy";"-map_metadata";"-1";"-map_chapters";"-1";"-avoid_negative_ts";"make_zero"};
+        if(maxSeconds!==null){..table.push(args,"-t");..table.push(args,..string.format("%.9f",maxSeconds));}
+        ..table.push(args,"-f");..table.push(args,"matroska");..table.push(args,"-y");..table.push(args,tempPath);
+        return args;
+    }
+    findFFmpeg=function(){
+        var entries=..string.splitLiteral(..string.getenv("PATH"):"",";");
+        for(i=1;#entries;1){
+            var dir=..string.trim(entries[i]);
+            if(..string.left(dir,1)==='"' && ..string.right(dir,1)==='"') dir=..string.slice(dir,2,-2,false);
+            if(#dir){
+                var file=..io.joinpath(dir,"ffmpeg.exe");
+                if(..io.exist(file) && !(::Kernel32.GetFileAttributesW(file)&0x10)) return ..io.fullpath(file);
+            }
+        }
+        error("直播录制必须使用 FFmpeg；请安装 FFmpeg 并将 ffmpeg.exe 所在目录加入 PATH。",2);
+    }
+    // Called on complete stderr lines, BEFORE any length truncation.
+    redactLog=function(text,inputUrl){
+        text=..tostring(text):"";
+        if(type(inputUrl)=="string" && #inputUrl) text=..string.replaceLiteral(text,inputUrl,"[直播URL已隐藏]");
+        var lower=..string.lower(text);
+        var parts={};var begin=1;var scan=1;
+        while(scan<=#text){
+            var found;
+            var schemes={"http://";"https://";"rtmp://"};
+            for(i=1;#schemes;1){var p=..string.indexOf(lower,schemes[i],scan);if(p && (!found || p<found))found=p;}
+            if(!found) break;
+            var finish=found;
+            while(finish<=#text){var ch=text[finish];if(ch<=32 || ch==34 || ch==39 || ch==60 || ch==62 || ch==93)break;finish++;}
+            if(found>begin)..table.push(parts,..string.slice(text,begin,found-1,false));
+            ..table.push(parts,"[URL已隐藏]");begin=finish;scan=finish;
+        }
+        if(begin<=#text)..table.push(parts,..string.slice(text,begin,-1,false));
+        text=..string.join(parts);
+        // Also remove standalone query values if FFmpeg ever emits them separately.
+        var keys={"txsecret";"txtime";"wxtoken";"signature";"token";"openid";"extbuf";"combuf";"sign"};
+        for(i=1;#keys;1){
+            var start=1;
+            while(true){
+                lower=..string.lower(text);
+                var p=..string.indexOf(lower,keys[i]+"=",start);if(!p)break;
+                var valueStart=p+#keys[i]+1;var finish=valueStart;
+                while(finish<=#text){var ch=text[finish];if(ch<=32 || ch==38 || ch==34 || ch==39 || ch==93)break;finish++;}
+                text=..string.concat(..string.slice(text,1,valueStart-1,false),"[已隐藏]",finish<=#text ? ..string.slice(text,finish,-1,false) : "");
+                start=valueStart+#"[已隐藏]";
+            }
+        }
+        return text;
+    }
+    newProgress=function(){return {pending="";frames=0;outTimeUs=0;reportedBytes=0;endSeen=false};}
+    consumeProgress=function(state,chunk){
+        if(!#chunk)return;
+        state.pending=..string.concat(state.pending,chunk);
+        if(#state.pending>65536)state.pending=..string.right(state.pending,65536,false);
+        while(true){
+            var pos=..string.indexOf(state.pending,'\n');if(!pos)break;
+            var line=..string.trim(..string.slice(state.pending,1,pos-1,false));
+            state.pending=pos<#state.pending ? ..string.slice(state.pending,pos+1,-1,false) : "";
+            var equal=..string.indexOf(line,"=");if(!equal)continue;
+            var key=..string.slice(line,1,equal-1,false);var value=..string.slice(line,equal+1,-1,false);
+            if(key=="progress" && value=="end"){state.endSeen=true;continue;}
+            var n=..tonumber(value);if(n===null || n<0)continue;
+            if(key=="frame")state.frames=..math.max(state.frames,n);
+            elseif(key=="out_time_us" || key=="out_time_ms")state.outTimeUs=..math.max(state.outTimeUs,n);
+            elseif(key=="total_size")state.reportedBytes=..math.max(state.reportedBytes,n);
+        }
+    }
+    validMatroska=function(data){return type(data)=="string" && #data>=4 && data[1]==0x1a && data[2]==0x45 && data[3]==0xdf && data[4]==0xa3;}
+    validateRecorded=function(exitCode,bytes,header,frames,outTimeUs){
+        if(exitCode!==0)error("FFmpeg 录制进程异常退出（代码 "+..tostring(exitCode)+"）",2);
+        if(type(bytes)!="number" || bytes<=64 || !validMatroska(header))error("录制尚无有效 Matroska 数据，未发布空文件",2);
+        if((frames:0)<=0 && (outTimeUs:0)<=0)error("录制尚无有效音视频数据，未发布空文件",2);
+        return true;
+    }
+    var readAvailable=function(handle,buffer){
+        var available={INT count=0};
+        if(!peekPipe(handle,null,0,null,available,null) || available.count<=0)return;
+        var count=..math.min(available.count,#buffer);var read={INT count=0};
+        if(!readPipe(handle,buffer,count,read,null) || read.count<=0)return;
+        return ..raw.tostring(buffer,1,read.count);
+    }
+    var appendError=function(state,text,inputUrl,flush=false){
+        if(#text)state.pending=..string.concat(state.pending,text);
+        while(true){
+            var pos=..string.indexOf(state.pending,'\n');if(!pos)break;
+            var line=..string.slice(state.pending,1,pos-1,false);
+            state.pending=pos<#state.pending ? ..string.slice(state.pending,pos+1,-1,false) : "";
+            if(!state.discard && #line<=65536)state.tail=..string.right(..string.concat(state.tail,redactLog(line,inputUrl),'\n'),maxLogBytes,false);
+            state.discard=false;
+        }
+        if(#state.pending>65536){state.pending="";state.discard=true;}
+        if(flush && !state.discard && #state.pending){state.tail=..string.right(..string.concat(state.tail,redactLog(state.pending,inputUrl)),maxLogBytes,false);state.pending="";}
+    }
+    var drain=function(child,buffer,progress,errors,url){
+        for(i=1;16;1){
+            var out=readAvailable(child.outPipeRead,buffer);if(#out)consumeProgress(progress,out);
+            var err=readAvailable(child.errPipeRead,buffer);if(#err)appendError(errors,err,url);
+            if(!#out && !#err)break;
+        }
+    }
+    var reserveTemp=function(outPath){
+        for(attempt=1;8;1){
+            var path=outPath+".live-"+..string.random(24)+".part";
+            // Numeric GENERIC_WRITE preserves CREATE_NEW; string mode "w" would overwrite.
+            var file=..fsys.file(path,0x40000000,0,1,0x80);
+            if(file){file.close();return path;}
+        }
+        error("创建本次录制专用临时文件失败",2);
+    }
+    var readHeader=function(path){
+        var file=..fsys.file(path,"r");if(!file)return;
+        var buffer=..raw.buffer(64);var count=file.readBuffer(buffer,#buffer);file.close();
+        if(count && count>0)return ..raw.tostring(buffer,1,count);
+    }
+    // Returns path, {bytes,path,stopped,ended,elapsedSeconds,verification,fullDecodeVerified}.
+    run=function(media,outPath,spec,stopCheck,logCallback,progressCallback,maxSeconds){
+        var prepared=validateArguments(media,outPath,spec,stopCheck,maxSeconds);
+        if(logCallback!==null && type(logCallback)!="function")error("日志回调须为函数或 null",2);
+        if(progressCallback!==null && type(progressCallback)!="function")error("进度回调须为函数或 null",2);
+        if(checkStop(stopCheck))error("录制开始前已取消，未创建产物。",2);
+        var ffmpeg=findFFmpeg();
+        var child,job,tempPath,failure,result;
+        var published=false;var stopped=false;var stopDeadline;
+        var started=..time.tick();
+        var progress=newProgress();var errors={pending="";tail="";discard=false};var buffer=..raw.buffer(65536);
+        try{
+            if(checkStop(stopCheck))error("录制开始前已取消，未创建产物。");
+            var dir=..io.splitpath(prepared.path).dir;
+            if(!..io.exist(dir))..fsys.createDir(dir);
+            tempPath=reserveTemp(prepared.path);
+            if(checkStop(stopCheck))error("录制开始前已取消，未创建产物。");
+            var jobError;
+            job,jobError=..process.job.limitKill();
+            if(!job)error("创建本次录制进程容器失败："+..tostring(jobError));
+            var spawnError,spawnCode,remainingChild;
+            child,spawnError,spawnCode,remainingChild=job.popen(ffmpeg,buildArguments(prepared.url,tempPath,maxSeconds),{showWindow=0;waitInputTimeout=0});
+            if(!child){child=remainingChild;error("启动 FFmpeg 录制失败："+..tostring(spawnError));}
+            child.codepage=65001;
+            started=..time.tick();var lastProgress=started-1000;
+            if(logCallback)logCallback("开始直播录制（Matroska）；点击停止后会保存已录制内容。");
+            while(true){
+                drain(child,buffer,progress,errors,prepared.url);
+                if(!child.process.stillActive())break;
+                var now=..time.tick();
+                if(!stopped && checkStop(stopCheck)){
+                    stopped=true;stopDeadline=now+stopWaitMs;
+                    if(logCallback)logCallback("正在停止直播录制并收尾文件……");
+                    var sent=child.writeUtf8('q\n');
+                    if(!sent && child.process.stillActive())error("向本次 FFmpeg 发送停止指令失败。");
+                }
+                if(stopped && now>=stopDeadline)error("FFmpeg 在 10 秒内未完成录制收尾；本次临时文件已取消发布。");
+                if(now-lastProgress>=1000){
+                    lastProgress=now;
+                    if(progressCallback)progressCallback(null,..io.getSize(tempPath):0,(now-started)/1000);
+                }
+                sleep(50);
+            }
+            drain(child,buffer,progress,errors,prepared.url);consumeProgress(progress,'\n');appendError(errors,null,prepared.url,true);
+            var exitCode=child.process.getExitCode();
+            if(exitCode!==0)error("FFmpeg 直播录制失败（退出代码 "+..tostring(exitCode)+"）："+errors.tail);
+            var bytes=..io.getSize(tempPath):0;
+            validateRecorded(exitCode,bytes,readHeader(tempPath),progress.frames,progress.outTimeUs);
+            var elapsed=(..time.tick()-started)/1000;
+            var reaped,reapError=job.wait(2000);
+            if(!reaped)error("本次 FFmpeg 子进程收尾未确认："+..tostring(reapError));
+            var closed,closeError=job.close();
+            if(!closed)error("关闭本次录制进程容器失败："+..tostring(closeError));
+            job=null;child.close();child=null;
+            if(!moveNoReplace(tempPath,prepared.path,8))error("发布录制文件失败；目标须不存在且目录可写（系统代码 "+::Kernel32.GetLastError()+"）");
+            published=true;
+            result={bytes=bytes;path=prepared.path;stopped=stopped;ended=!stopped;elapsedSeconds=elapsed;verification="recorded";fullDecodeVerified=false};
+        }
+        catch(e){failure=redactLog(..tostring(e),prepared.url);}
+        // Only the PRIVATE job contains this run's child. Never enumerate/kill other FFmpeg.
+        if(child && child.process && child.process.stillActive()){
+            try{child.writeUtf8('q\n');}catch(e){}
+            var cleanupDeadline=..time.tick()+1000;
+            while(child.process.stillActive() && ..time.tick()<cleanupDeadline){
+                drain(child,buffer,progress,errors,prepared.url);sleep(25);
+            }
+        }
+        if(job){
+            var cleaned,cleanupError=job.dispose(2000,1);
+            if(!cleaned){
+                job.close();
+                failure=..string.concat(failure: "",'\n',"本次录制子进程清理未确认：",redactLog(..tostring(cleanupError),prepared.url));
+            }
+        }
+        if(child)child.close();
+        if(tempPath && !published)..io.remove(tempPath);
+        if(failure)error(failure,2);
+        if(progressCallback)progressCallback(null,result.bytes,result.elapsedSeconds);
+        if(logCallback)logCallback((result.stopped ? "录制已停止并保存：" : "直播录制已结束并保存：")+result.path);
+        return result.path,result;
+    }
+}

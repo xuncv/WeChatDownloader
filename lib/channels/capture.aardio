@@ -75,6 +75,7 @@ var buildMedia = function(object,title){
         var contact = object[["contact"]];
         if(type(contact)=="table") author=scalarText(contact[["nickname"]]);
         var result = {
+            type="video";
             url=url; decodeKey=key; description=description; author=author;
             id=scalarText(object[["id"]]);
             duration=..tonumber(field(media,"videoPlayLen")):0;
@@ -249,7 +250,7 @@ var playerWindows = function(processes){
     return result;
 }
 
-var scanProcess = function(pid,title,cancelCheck){
+var scanProcess = function(pid,title,cancelCheck,inspectBlock){
     var prcs=..process(pid,0x410);
     if(!prcs) return null,"打开播放进程失败";
     // Pointer-only I/O keeps the destination and byte count buffers stable
@@ -292,15 +293,20 @@ var scanProcess = function(pid,title,cancelCheck){
                     if(data && readCount>0){
                         scanned+=readCount;
                         if(scanned>2147483648) error("已达到单进程读取上限");
-                        if(..string.indexOf(data,title) || ..string.indexOf(data,escaped)) result=findInText(data,title,cancelCheck);
-                        if(!result){
-                            var hit=..string.indexOf(data,wideNeedle) || ..string.indexOf(data,wideEscaped);
-                            if(hit){
-                                var start=(hit%2==0)?2:1;
-                                var bytes=..string.slice(data,start);
-                                if(#bytes%2) bytes=..string.slice(bytes,1,-2);
-                                var utf8=..string.fromUtf16(bytes,65001,#bytes/2);
-                                if(utf8) result=findInText(utf8,title,cancelCheck);
+                        if(inspectBlock){
+                            result=inspectBlock(data,cancelCheck);
+                        }
+                        else{
+                            if(..string.indexOf(data,title) || ..string.indexOf(data,escaped)) result=findInText(data,title,cancelCheck);
+                            if(!result){
+                                var hit=..string.indexOf(data,wideNeedle) || ..string.indexOf(data,wideEscaped);
+                                if(hit){
+                                    var start=(hit%2==0)?2:1;
+                                    var bytes=..string.slice(data,start);
+                                    if(#bytes%2) bytes=..string.slice(bytes,1,-2);
+                                    var utf8=..string.fromUtf16(bytes,65001,#bytes/2);
+                                    if(utf8) result=findInText(utf8,title,cancelCheck);
+                                }
                             }
                         }
                         if(result){result.rendererPid=pid;break;}
@@ -392,3 +398,6 @@ _findInText=findInText;
 _findObject=findObject;
 _field=field;
 _protectIntegerFields=protectIntegerFields;
+_processTree=processTree;
+_playerWindows=playerWindows;
+_scanProcess=scanProcess;

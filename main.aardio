@@ -1,6 +1,10 @@
-// All application logic lives in aardio modules embedded by the official IDE.
-// Optional command-line checks exercise the same modules as the GUI.
+// Shared application entry. All media logic is embedded by the official IDE.
 import JSON;
+if(_ARGV.gui){
+    import channels.gui;
+    if(_ARGV.metadata)channels.gui.loadMedia(JSON.load(_ARGV.metadata));
+    return win.loopMessage();
+}
 if(_ARGV.selftest){
     import channels.selftest;
     var report=channels.selftest.run(_ARGV.selftest);
@@ -22,33 +26,69 @@ if(_ARGV.fixture){
     ::Kernel32.api("ExitProcess","void(INT)")(exitCode);
     return;
 }
+if(_ARGV.livefixture){
+    var report;
+    try{
+        import channels.liveRecordIntegrationTests;
+        report=channels.liveRecordIntegrationTests.run(_ARGV.livefixture,_ARGV.output);
+    }
+    catch(e){report={ok=false;exception=tostring(e)};}
+    JSON.save(_ARGV.result,report,true,false);
+    var exitCode=1;
+    if(report.ok)exitCode=0;
+    ::Kernel32.api("ExitProcess","void(INT)")(exitCode);
+    return;
+}
 if(_ARGV.inspect){
     import win;
     import channels.capture_uia;
     channels.capture_uia.debug=true;
     var bounds=win.getRect(tonumber(_ARGV.inspect));
-    var result,reason=channels.capture_uia.inspect(tonumber(_ARGV.inspect),bounds);
+    var result,reason=channels.capture_uia.inspect(tonumber(_ARGV.inspect),bounds,null,_ARGV.kind);
     JSON.save(_ARGV.result,{result=result;reason=reason;bounds=bounds},true,false);
     return;
 }
 if(_ARGV.capture || _ARGV.metadata){
     var report={logs={}};
     try{
-        import channels.download;
         var media;
+        var logCallback=function(line){table.push(report.logs,tostring(line));}
         if(_ARGV.capture){
-            import channels.capture;
             var reason;
-            media,reason=channels.capture.run(_ARGV.title:"",null,function(line){table.push(report.logs,tostring(line));});
+            if(_ARGV.kind=="live"){
+                import channels.liveCapture;
+                media,reason=channels.liveCapture.run(_ARGV.title:"",null,logCallback);
+            }
+            else{
+                import channels.capture;
+                media,reason=channels.capture.run(_ARGV.title:"",null,logCallback);
+            }
             if(!media)error(reason:"未找到媒体参数");
             JSON.save(_ARGV.capture,media,true,false);
         }
         else media=JSON.load(_ARGV.metadata);
+        report.type=media.type:"video";
         report.description=media.description;
-        report.qualities=media.qualities;
         report.bestIndex=media.bestIndex;
+        report.qualities={};
+        for(i=1;#media.qualities;1){
+            var q=media.qualities[i];
+            table.push(report.qualities,{id=q.id;label=q.label;format=q.format;width=q.width;height=q.height});
+        }
+        if(media.type=="live")report.liveId=media.liveId;
         if(_ARGV.output){
-            var path,info=channels.download.run(media,_ARGV.output,_ARGV.spec:"",_ARGV.verify!="false",null,function(line){table.push(report.logs,tostring(line));});
+            var path,info;
+            if(media.type=="live"){
+                if(!_ARGV.duration)error("命令行直播录制请指定 --duration 秒数，持续录制可使用界面");
+                var seconds=tonumber(_ARGV.duration);
+                if(!seconds)error("--duration 须为正数秒数");
+                import channels.liveRecord;
+                path,info=channels.liveRecord.run(media,_ARGV.output,_ARGV.spec:"",null,logCallback,null,seconds);
+            }
+            else{
+                import channels.download;
+                path,info=channels.download.run(media,_ARGV.output,_ARGV.spec:"",_ARGV.verify!="false",null,logCallback);
+            }
             report.output=path;report.download=info;
         }
         report.ok=true;

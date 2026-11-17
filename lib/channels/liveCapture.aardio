@@ -1,0 +1,497 @@
+// Live capture uses the existing read-only scanner and keeps state per PID.
+// run(title,cancelCheck,logCallback) -> normalized live media, or null,reason.
+import JSON;
+import channels.capture;
+import channels.capture_uia;
+
+namespace channels.liveCapture;
+
+var checkedCancel=function(cancelCheck){if(cancelCheck && cancelCheck()) error("任务已取消");}
+var whitespace=function(ch){return ch==9 || ch==10 || ch==13 || ch==32;}
+var forbiddenUrlByte=function(ch){
+    return ch<=32 || ch>=127 || ch==34 || ch==39 || ch==44 || ch==60 || ch==62 || ch==92 || ch==96;
+}
+var field=function(object,name){
+    if(type(object)!="table")return;
+    var value=object[[name]];
+    if(value!==null && (type(value)!="string" || #value))return value;
+    var parts={};
+    for(i=1;#name;1){
+        var ch=name[i];
+        if(ch>=65 && ch<=90)..table.push(parts,"_"+..string.char(ch+32));
+        else ..table.push(parts,..string.char(ch));
+    }
+    return object[[..string.join(parts)]];
+}
+var textValue=function(value){if(type(value)=="string")return value;return "";}
+var uint64Text=function(value){
+    var text;
+    if(type(value)=="string")text=value;
+    elseif(..math.isSize64(value))text=..tostring(value);
+    elseif(type(value)=="number" && value>=0 && value<=9007199254740991 && value==..math.floor(value))text=..math.stringify(value,0);
+    else return;
+    if(!#text)return;
+    for(i=1;#text;1)if(text[i]<48 || text[i]>57)return;
+    text=..string.trimLeft(text,"0");
+    if(!#text)text="0";
+    if(#text>20 || (#text==20 && text>"18446744073709551615"))return;
+    return text;
+}
+var normalizedQuery=function(title){
+    title=..string.trim(textValue(title));
+    var suffix="的直播";
+    if(#title>#suffix && ..string.slice(title,#title-#suffix+1)==suffix)title=..string.slice(title,1,#title-#suffix);
+    return ..string.trim(title);
+}
+
+// Parse the URL as bytes. Never decode/rebuild its signed query string.
+var parseUrl=function(url){
+    if(type(url)!="string" || #url<16 || #url>8192)return;
+    for(i=1;#url;1)if(forbiddenUrlByte(url[i]))return;
+    var prefix=..string.lower(..string.slice(url,1,8));
+    var hostStart;
+    if(prefix=="https://")hostStart=9;
+    elseif(..string.slice(prefix,1,7)=="http://")hostStart=8;
+    else return;
+    var pathStart=..string.indexOf(url,"/",hostStart);
+    if(!pathStart || pathStart==hostStart)return;
+    var authority=..string.slice(url,hostStart,pathStart-1);
+    if(..string.indexOf(authority,"@") || ..string.indexOf(authority,"?") || ..string.indexOf(authority,"#"))return;
+    var pathEnd=#url;
+    var question=..string.indexOf(url,"?",pathStart);
+    var fragment=..string.indexOf(url,"#",pathStart);
+    if(question)pathEnd=question-1;
+    if(fragment && fragment-1<pathEnd)pathEnd=fragment-1;
+    if(question){
+        var query=..string.slice(url,question+1,fragment ? fragment-1 : #url);
+        var parameters=..string.splitLiteral(query,"&");
+        for(i=1;#parameters;1){
+            var item=parameters[i];
+            var equal=..string.indexOf(item,"=");
+            if(!equal)continue;
+            var name=..string.lower(..string.slice(item,1,equal-1));
+            if(name!="wxtoken" && name!="txsecret" && name!="txtime")continue;
+            var value=..string.slice(item,equal+1);
+            if(name=="txtime"){if(#value<8 || #value>16)return;}
+            elseif(#value!=32)return;
+            for(j=1;#value;1){
+                var ch=value[j];
+                if(!((ch>=48 && ch<=57)||(ch>=65 && ch<=70)||(ch>=97 && ch<=102)))return;
+            }
+        }
+    }
+    var path=..string.slice(url,pathStart,pathEnd);
+    var format,extension;
+    var lower=..string.lower(path);
+    if(..string.slice(lower,-4)==".flv"){format="flv";extension=".flv";}
+    elseif(..string.slice(lower,-5)==".m3u8"){format="hls";extension=".m3u8";}
+    else return;
+    var marker=..string.indexOf(path,"/orig_");
+    var idStart;
+    if(marker)idStart=marker+6;
+    else{
+        marker=..string.indexOf(path,"/live_");
+        if(marker)idStart=marker+6;
+    }
+    if(!idStart)return;
+    var at=idStart;
+    while(at<=#path && path[at]>=48 && path[at]<=57)at++;
+    if(at==idStart || path[at]!=95)return;
+    var liveId=uint64Text(..string.slice(path,idStart,at-1));
+    if(!liveId)return;
+    var tag=..string.slice(path,at+1,#path-#extension);
+    if(!#tag || #tag>64)return;
+    for(i=1;#tag;1){
+        var ch=tag[i];
+        if(!((ch>=48 && ch<=57)||(ch>=65 && ch<=90)||(ch>=97 && ch<=122)||ch==95||ch==45))return;
+    }
+    var rank=100;
+    if(format=="hls")rank=20;
+    if(format=="flv" && ..string.lower(tag)=="jf430")rank=10;
+    return {id=tag;url=url;format=format;rank=rank;liveId=liveId;host=..string.slice(url,hostStart,pathStart-1)};
+}
+
+var newState=function(query,exactAnchor="",rendererPid=0){
+    return {query=normalizedQuery(query);exactAnchor=..string.trim(textValue(exactAnchor));rendererPid=rendererPid;
+        candidates={};seenUrls={};boundUrls={};bound=false;liveId="";author="";description="";bindingSource=""};
+}
+var addCandidate=function(state,url){
+    if(state.seenUrls[[url]])return state.seenUrls[[url]];
+    var candidate=parseUrl(url);
+    if(!candidate)return;
+    if(#state.candidates>=2048)return;
+    ..table.push(state.candidates,candidate);
+    state.seenUrls[[url]]=candidate;
+    return candidate;
+}
+var nameMatches=function(state,author,description=""){
+    author=..string.trim(textValue(author));
+    if(!#author)return false;
+    if(#state.exactAnchor)return author==state.exactAnchor;
+    if(#state.author)return author==state.author;
+    if(!#state.query)return false;
+    return !!(..string.indexOf(author,state.query) || ..string.indexOf(textValue(description),state.query));
+}
+var bind=function(state,author,description,room,urls,source){
+    room=uint64Text(room);
+    if(!room || !nameMatches(state,author,description))return false;
+    if(state.bound && (state.liveId!=room || state.author!=..string.trim(author)))return false;
+    var valid={};
+    for(i=1;#urls;1){
+        var candidate=parseUrl(urls[i]);
+        if(candidate && candidate.liveId==room)..table.push(valid,candidate);
+    }
+    if(!#valid)return false;
+    state.bound=true;state.liveId=room;state.author=..string.trim(author);
+    description=..string.trim(textValue(description));
+    if(#description)state.description=description;
+    elseif(!#state.description)state.description=..string.concat(state.author,"的直播");
+    state.bindingSource=source;
+    for(i=1;#valid;1){
+        addCandidate(state,valid[i].url);
+        state.boundUrls[[valid[i].url]]=true;
+    }
+    return true;
+}
+var filename=function(author,room){
+    var parts={};
+    for(i=1;#author;1){
+        var ch=author[i];
+        if(ch<32 || ..string.indexOf(`<>:"/\|?*`,..string.char(ch)))..table.push(parts,"_");
+        else ..table.push(parts,..string.char(ch));
+    }
+    var name=..string.trim(..string.slice(..string.join(parts),1,48,true)," .");
+    if(!#name)name="直播";
+    return ..string.concat("视频号直播_",name,"_",room,".mkv");
+}
+var result=function(state){
+    if(!state.bound)return;
+    var qualities={};
+    for(i=1;#state.candidates;1){
+        var candidate=state.candidates[i];
+        if(candidate.liveId==state.liveId){
+            ..table.push(qualities,{id=candidate.id;label=..string.concat(candidate.format=="hls" ? "HLS" : "FLV"," · ",candidate.id);
+                url=candidate.url;format=candidate.format;rank=candidate.rank;bound=!!state.boundUrls[[candidate.url]]});
+        }
+    }
+    if(!#qualities)return;
+    ..table.sort(qualities,function(b){
+        var a=owner;
+        if(a.rank!=b.rank)return a.rank<b.rank;
+        if(a.bound!=b.bound)return a.bound;
+        if(a.id!=b.id)return a.id<b.id;
+        return a.url<b.url;
+    });
+    var unique={};var seen={};
+    for(i=1;#qualities;1){
+        var quality=qualities[i];
+        if(seen[[quality.id]])continue;
+        seen[[quality.id]]=true;
+        quality.bound=null;
+        ..table.push(unique,quality);
+    }
+    qualities=unique;
+    return {type="live";url=qualities[1].url;description=state.description;author=state.author;liveId=state.liveId;
+        rendererPid=state.rendererPid;filename=filename(state.author,state.liveId);qualities=qualities;bestIndex=0;bindingSource=state.bindingSource};
+}
+
+var urlsInText=function(text,cancelCheck){
+    var urls={};var offset=1;var attempts=0;
+    while(offset<=#text){
+        if(attempts%16==0)checkedCancel(cancelCheck);
+        var begin=..string.indexOf(text,"http",offset);
+        if(!begin)break;
+        var at=begin;
+        while(at<=#text && at-begin<=8192 && !forbiddenUrlByte(text[at]))at++;
+        // A raw block ending in the middle of a URL is not a complete candidate.
+        if(at<=#text && at>begin && at-begin<=8192){
+            var url=..string.slice(text,begin,at-1);
+            if(parseUrl(url))..table.push(urls,url);
+        }
+        offset=at+1;attempts++;
+    }
+    return urls;
+}
+
+// Verified player telemetry layout: ...URL,...,anchor,,liveId,...\0.
+// The URL and the room ID must agree inside the SAME NUL-delimited record.
+var scanCsv=function(state,text,cancelCheck){
+    var needle=state.query;
+    if(#state.exactAnchor)needle=state.exactAnchor;
+    if(!#needle)return;
+    var offset=1;var attempts=0;
+    while(offset<=#text && attempts<80){
+        checkedCancel(cancelCheck);
+        var pos=..string.indexOf(text,needle,offset);
+        if(!pos)break;
+        offset=pos+#needle;attempts++;
+        var left=pos;
+        while(left>1 && text[left-1]!=0 && pos-left<65536)left--;
+        var right=pos;
+        while(right<=#text && text[right]!=0 && right-pos<65536)right++;
+        if(right>#text || right-pos>=65536 || pos-left>=65536)continue;
+        var nameBegin=pos;
+        while(nameBegin>left && text[nameBegin-1]!=44)nameBegin--;
+        var nameEnd=pos+#needle;
+        while(nameEnd<right && text[nameEnd]!=44)nameEnd++;
+        if(nameEnd>=right || text[nameEnd+1]!=44)continue;
+        var author=..string.slice(text,nameBegin,nameEnd-1);
+        if(!nameMatches(state,author))continue;
+        var roomBegin=nameEnd+2;var roomEnd=roomBegin;
+        while(roomEnd<right && text[roomEnd]>=48 && text[roomEnd]<=57)roomEnd++;
+        if(roomEnd==roomBegin || roomEnd>=right || text[roomEnd]!=44)continue;
+        var room=uint64Text(..string.slice(text,roomBegin,roomEnd-1));
+        if(!room)continue;
+        var record=..string.slice(text,left,right-1);
+        var urls=urlsInText(..string.concat(record,'\0'),cancelCheck);
+        bind(state,author,"",room,urls,"csv");
+    }
+}
+
+// Quote integer ID tokens before JSON parsing so uint64 never passes through a
+// floating point conversion. Other values and URL query bytes stay untouched.
+var protectIds=function(text){
+    var parts={};var begin=1;var at=1;
+    while(at<=#text){
+        if(text[at]!=34){at++;continue;}
+        var start=at;at++;
+        while(at<=#text){
+            if(text[at]==92){at+=2;continue;}
+            if(text[at]==34)break;
+            at++;
+        }
+        var finish=at;
+        if(finish>#text)break;
+        var name=..string.slice(text,start+1,finish-1);
+        var after=finish+1;
+        while(after<=#text && whitespace(text[after]))after++;
+        if((name=="liveId" || name=="live_id" || name=="id" || name=="objectId" || name=="object_id") && text[after]==58){
+            after++;
+            while(after<=#text && whitespace(text[after]))after++;
+            var numberStart=after;
+            while(after<=#text && text[after]>=48 && text[after]<=57)after++;
+            if(after>numberStart && after<=#text && (text[after]==44 || text[after]==125 || text[after]==93 || whitespace(text[after]))){
+                ..table.push(parts,..string.slice(text,begin,numberStart-1));
+                ..table.push(parts,..string.concat('"',..string.slice(text,numberStart,after-1),'"'));
+                begin=after;at=after;continue;
+            }
+        }
+        at=finish+1;
+    }
+    if(begin==1)return text;
+    ..table.push(parts,..string.slice(text,begin));return ..string.join(parts);
+}
+var objectAuthor=function(object){
+    var contact=field(object,"anchorContact");
+    if(type(contact)=="table" && #textValue(contact[["nickname"]]))return contact.nickname;
+    contact=field(object,"contact");
+    if(type(contact)=="table" && #textValue(contact[["nickname"]]))return contact.nickname;
+    return textValue(field(object,"nickname"));
+}
+var objectDescription=function(object){
+    var description=textValue(field(object,"liveDescription"));
+    if(#description)return description;
+    var desc=field(object,"objectDesc");
+    if(type(desc)=="table" && #textValue(desc[["description"]]))return desc.description;
+    return textValue(field(object,"description"));
+}
+var directLive=function(object){
+    if(type(object)!="table")return;
+    var info=field(object,"liveInfo");
+    var room=uint64Text(field(info,"liveId"));
+    if(!room)room=uint64Text(field(object,"liveId"));
+    if(!room)return;
+    var urls={};
+    var append=function(value){if(type(value)=="string" && #value)..table.push(urls,value);}
+    var sdk=field(object,"liveSdkInfo");
+    if(type(sdk)=="table")append(field(sdk,"liveCdnUrl"));
+    if(type(info)=="table"){
+        sdk=field(info,"liveSdkInfo");
+        if(type(sdk)=="table")append(field(sdk,"liveCdnUrl"));
+        append(field(info,"streamUrl"));
+    }
+    append(field(object,"streamUrl"));
+    return room,urls;
+}
+var scanObject;
+scanObject=function(state,value,cancelCheck,depth=0){
+    if(type(value)!="table" || depth>24)return;
+    checkedCancel(cancelCheck);
+    var room,urls=directLive(value);
+    if(room)bind(state,objectAuthor(value),objectDescription(value),room,urls,"json");
+    // Explicit {profile,live} wrapper is supported; a recommendation array is
+    // never flattened to pair one room's nickname with another room's SDK URL.
+    var profile=value[["profile"]];var live=value[["live"]];
+    if(type(profile)=="table" && type(live)=="table"){
+        room,urls=directLive(live);
+        var author=objectAuthor(live);var profileAuthor=objectAuthor(profile);
+        var info=field(profile,"liveInfo");var profileRoom=uint64Text(field(info,"liveId"));
+        if(!#author)author=profileAuthor;
+        var description=objectDescription(live);
+        if(!#description)description=objectDescription(profile);
+        if(room && (!#profileAuthor || author==profileAuthor) && (!profileRoom || profileRoom==room))bind(state,author,description,room,urls,"json");
+    }
+    if(#value){for(i=1;#value;1)if(type(value[i])=="table")scanObject(state,value[i],cancelCheck,depth+1);}
+    else {for(k,child in value)if(type(child)=="table")scanObject(state,child,cancelCheck,depth+1);}
+}
+var balancedEnd=function(text,start){
+    var stack={};var quoted=false;var escaped=false;
+    var limit=..math.min(#text,start+1048575);
+    for(i=start;limit;1){
+        var ch=text[i];
+        if(quoted){
+            if(escaped)escaped=false;
+            elseif(ch==92)escaped=true;
+            elseif(ch==34)quoted=false;
+            elseif(ch<32)return;
+        }
+        else{
+            if(ch==34)quoted=true;
+            elseif(ch==123 || ch==91)..table.push(stack,ch);
+            elseif(ch==125 || ch==93){
+                var expected=ch==125 ? 123 : 91;
+                if(!#stack || stack[#stack]!=expected)return;
+                ..table.remove(stack,#stack);
+                if(!#stack)return i;
+            }
+            elseif(ch==0)return;
+        }
+    }
+}
+var scanJson=function(state,text,cancelCheck){
+    var needle=state.query;
+    if(#state.exactAnchor)needle=state.exactAnchor;
+    if(!#needle)return;
+    var needles={needle};
+    var encoded=..JSON.stringify(needle,false,true);
+    if(encoded){encoded=..string.slice(encoded,2,-2);if(encoded!=needle)..table.push(needles,encoded);}
+    var tried={};
+    for(n=1;#needles;1){
+        var offset=1;
+        for(attempt=1;40;1){
+            checkedCancel(cancelCheck);
+            var pos=..string.indexOf(text,needles[n],offset);
+            if(!pos)break;
+            offset=pos+#needles[n];
+            var left=..math.max(1,pos-160000);var starts={};
+            for(j=pos;left;-1)if(text[j]==123){..table.push(starts,j);if(#starts>=500)break;}
+            for(i=1;#starts;1){
+                if(i%16==0)checkedCancel(cancelCheck);
+                var start=starts[i];
+                if(tried[[start]])continue;
+                tried[[start]]=true;
+                var finish=balancedEnd(text,start);
+                if(!finish || finish<pos+#needles[n]-1)continue;
+                var object=..JSON.tryParse(protectIds(..string.slice(text,start,finish)));
+                if(type(object)=="table")scanObject(state,object,cancelCheck);
+            }
+        }
+    }
+}
+var inspectText=function(state,text,cancelCheck){
+    var urls=urlsInText(text,cancelCheck);
+    for(i=1;#urls;1)addCandidate(state,urls[i]);
+    scanCsv(state,text,cancelCheck);
+    var ready=result(state);
+    if(ready && ready.qualities[1].rank==10)return ready;
+    scanJson(state,text,cancelCheck);
+    ready=result(state);
+    if(ready && ready.qualities[1].rank==10)return ready;
+}
+var inspectBlock=function(state,data,cancelCheck){
+    checkedCancel(cancelCheck);
+    if(type(data)!="string" || !#data)return;
+    var ready=inspectText(state,data,cancelCheck);
+    if(ready)return ready;
+    var starts={};
+    var markers={..string.toUtf16("http");..string.toUtf16(state.query)};
+    if(#state.exactAnchor)..table.push(markers,..string.toUtf16(state.exactAnchor));
+    for(i=1;#markers;1){
+        if(!#markers[i])continue;
+        var offset=1;
+        for(attempt=1;8;1){
+            var hit=..string.indexOf(data,markers[i],offset);
+            if(!hit)break;
+            starts[(hit%2==0)?2:1]=true;offset=hit+#markers[i];
+        }
+    }
+    for(start=1;2;1){
+        if(!starts[start])continue;
+        checkedCancel(cancelCheck);
+        var bytes=..string.slice(data,start);
+        if(#bytes%2)bytes=..string.slice(bytes,1,-2);
+        if(!#bytes)continue;
+        var text=..string.fromUtf16(bytes,65001,#bytes/2);
+        if(text){ready=inspectText(state,text,cancelCheck);if(ready)return ready;}
+    }
+}
+
+var runInternal=function(title,cancelCheck,logCallback){
+    var query=normalizedQuery(title);
+    var log=function(line){if(logCallback)logCallback(line);}
+    checkedCancel(cancelCheck);
+    var capture=..channels.capture;
+    var processes=capture._processTree();var windows=capture._playerWindows(processes);
+    var selected,author="";
+    for(i=1;#windows;1){
+        checkedCancel(cancelCheck);
+        var window=windows[i];
+        var visible=..channels.capture_uia.inspect(window.hwnd,window.bounds,cancelCheck,"live");
+        if(!visible || visible.type!="live" || !#visible.author)continue;
+        if(!#query || ..string.indexOf(visible.author,query) || ..string.indexOf(query,visible.author)){
+            selected=window;author=visible.author;
+            if(!#query)query=author;
+            break;
+        }
+    }
+    if(!#query)return null,"请先打开目标视频号直播窗口并保持可见，或填写准确的主播名称";
+    var roots={};
+    if(selected)roots[selected.pid]=true;
+    else{
+        // Explicit-title fallback remains confined to WeChat-owned hosts.
+        for(pid,p in processes){
+            var parent=processes[p.parent];
+            if(p.name=="wechatappex.exe" && parent && (parent.name=="weixin.exe" || parent.name=="wechat.exe"))roots[pid]=true;
+        }
+    }
+    if(!..table.next(roots))return null,"未找到视频号直播播放进程";
+    var descendants={};
+    for(pid,yes in roots)descendants[pid]=true;
+    for(pass=1;8;1){
+        var added=false;
+        for(pid,p in processes)if(descendants[p.parent] && !descendants[pid]){descendants[pid]=true;added=true;}
+        if(!added)break;
+    }
+    var pids={};
+    for(pid,p in processes)if(descendants[pid] && p.name=="wechatappex.exe")..table.push(pids,pid);
+    ..table.sort(pids);
+    if(!#pids)return null,"未找到视频号直播渲染进程";
+    log(..string.concat("正在识别直播：",#author ? author : query));
+    log("正在读取直播流信息……");
+    for(i=1;#pids;1){
+        checkedCancel(cancelCheck);
+        var pid=pids[i];var state=newState(query,author,pid);
+        var media,reason=capture._scanProcess(pid,query,cancelCheck,function(data,check){return inspectBlock(state,data,check);});
+        checkedCancel(cancelCheck);
+        if(!media)media=result(state);
+        if(media){
+            media.rendererPid=pid;
+            log(..string.concat("直播识别成功：",media.author,"（",..tostring(#media.qualities)," 条实际播放地址）"));
+            return media;
+        }
+    }
+    return null,"未找到与主播和直播 ID 严格匹配的播放地址；请播放几秒后重新获取";
+}
+run=function(title,cancelCheck,logCallback){
+    var media,reason;
+    try{media,reason=runInternal(title,cancelCheck,logCallback);}
+    catch(e){reason=..tostring(e);}
+    return media,reason;
+}
+
+// Pure fixture hooks: no process/native calls are performed by these functions.
+_newState=newState;
+_inspectBlock=inspectBlock;
+_result=result;
+_parseUrl=parseUrl;
+_protectIds=protectIds;

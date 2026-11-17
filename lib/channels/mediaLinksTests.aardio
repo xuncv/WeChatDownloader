@@ -1,0 +1,21 @@
+import channels.mediaLinks;
+namespace channels.mediaLinksTests;
+run=function(){
+    var links=..channels.mediaLinks;
+    var checks=0;
+    var expect=function(value,message){if(!value)error("mediaLinks: "+message);checks++;}
+    var mustThrow=function(fn,message){var caught=false;try{fn();}catch(e){caught=true;}expect(caught,message);}
+    var rawUrl="https://pull-m1.wxlivecdn.com/trtc_fixture/orig_18446744073709551615_jf430.flv?sig=A%2fb+%2F&token=x%3Dy%26z&&empty=";
+    var hls="https://pull-l1.wxlivecdn.com/trtc_fixture/orig_18446744073709551615_test.m3u8?sig=%2B%3D";
+    var media={type="live";url=rawUrl;description='Fixture\r\nroom';qualities={{id="flv";url=rawUrl};{id="hls";url=hls}}};
+    expect(links.selectedUrl(media,"")==rawUrl,"default signed URL changed");
+    expect(links.selectedUrl(media,"flv")==rawUrl,"FLV signed URL changed");
+    expect(links.selectedUrl(media,"hls")==hls,"HLS URL selection failed");
+    expect(links.playlist(media,"hls")==..string.concat('#EXTM3U\r\n#EXTINF:-1,Fixture  room\r\n',hls,'\r\n'),"playlist title or signature changed");
+    mustThrow(function(){links.selectedUrl(media,"missing");},"unknown line accepted");
+    mustThrow(function(){links.playlist({type="video";url=rawUrl},"");},"video accepted as live playlist");
+    mustThrow(function(){links.playlist({type="live";url='https://example.test/live\r\nInjected'},"");},"control characters accepted");
+    var video={type="video";url="https://finder.video.qq.com/stodownload?sig=%2F+&X-snsvideoflag=old"};
+    expect(links.selectedUrl(video,"xWT111")=="https://finder.video.qq.com/stodownload?sig=%2F+&X-snsvideoflag=xWT111","video selector changed signed query");
+    return {ok=true;checks=checks};
+}

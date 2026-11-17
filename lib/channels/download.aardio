@@ -152,6 +152,7 @@ namespace channels.download {
     // aardio has no finally keyword: cleanup follows the catch on every path.
     run = function(media,outPath,spec,verify,cancelCheck,logCallback,progressCallback){
         if(type(media)!="table") error("媒体参数须为表",2);
+        if(media.type=="live") error("直播请使用录制流程",2);
         if(type(outPath)!="string" || !#outPath) error("请选择新建的 MP4 文件",2);
         var key=checkKey(media.decodeKey);
         var url=withQuality(media.url,spec);

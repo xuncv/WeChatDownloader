@@ -49,7 +49,14 @@ run = function(output){
         import channels.captureTests;
         report.capture=..channels.captureTests.run();
         report.download=..channels.downloadTests.run();
-        report.ok=report.invalidKeysRejected && report.download.ok && report.capture.passed==12;
+        import channels.liveCaptureTests;
+        import channels.liveRecordTests;
+        import channels.mediaLinksTests;
+        report.liveCapture=..channels.liveCaptureTests.run();
+        report.liveRecord=..channels.liveRecordTests.run();
+        report.mediaLinks=..channels.mediaLinksTests.run();
+        report.ok=report.invalidKeysRejected && report.download.ok && report.capture.passed==12
+            && report.liveCapture.ok && report.liveRecord.ok && report.mediaLinks.ok;
     }
     catch(e){report.exception=tostring(e);report.ok=false;}
     ..JSON.save(..io.joinpath(output,"selftest.json"),report,true,false);

@@ -1,0 +1,42 @@
+{
+  "version": "3.1.0.0",
+  "validated_on": "2026-11-17",
+  "ok": true,
+  "artifact": {
+    "path": "dist/WeChatDownloader.exe",
+    "bytes": 2439168,
+    "sha256": "da66c3b4c909c0f35e85941a95f54e027ce1b48143b01e73a7339382af95a4c2"
+  },
+  "core": {
+    "isaac64_vectors": 5,
+    "video_capture_cases": 12,
+    "offline_download_checks": 23,
+    "live_capture_checks": 65,
+    "live_record_checks": 67,
+    "link_checks": 8,
+    "native_query_repeats": 1000
+  },
+  "http": {
+    "video_cases": 13,
+    "live_record_cases": 7,
+    "live_record_checks": 22
+  },
+  "desktop": {
+    "live_line_selection": true,
+    "exact_signed_url_copy": true,
+    "m3u_export": true,
+    "stop_recording_and_save": true,
+    "close_window_and_save": true,
+    "clear_parameters_on_mode_switch": true,
+    "video_download_and_decryption": true,
+    "recording_container_errors": false,
+    "recording_full_decode_exit": 0
+  },
+  "real_video_regression": {
+    "same_as_v30": true,
+    "sha256": "8f09e9f51ea93600fa6e0c263724f4944a966dfb3cf51b5892390b46420981a9",
+    "full_decode_verified": true
+  },
+  "live_runtime_capture_retested": false,
+  "live_runtime_note": "本轮没有可见的微信直播窗口。直播采集用先前实机分析形成的合成记录回归，录制使用本地合成 H.264/AAC 流；新打开直播间的端到端实机采集尚待确认。"
+}

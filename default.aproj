@@ -1,4 +1,4 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<project ver="10" name="WeChatDownloader" libEmbed="true" ui="win" output="WeChatDownloader.exe" CompanyName="Local Tools" FileDescription="纯 aardio 视频号算法下载器" ProductName="WeChatDownloader" InternalName="WeChatDownloader" FileVersion="3.0.0.0" ProductVersion="3.0.0.0" publishDir="/dist/" dstrip="false" LegalCopyright="Copyright (C) 作者 2011">
+<project ver="10" name="WeChatDownloader" libEmbed="true" ui="win" output="WeChatDownloader.exe" CompanyName="Local Tools" FileDescription="aardio 视频号视频与直播下载器" ProductName="WeChatDownloader" InternalName="WeChatDownloader" FileVersion="3.1.0.0" ProductVersion="3.1.0.0" publishDir="/dist/" dstrip="false" LegalCopyright="Copyright (C) 作者 2011">
 	<file name="main" path="main.aardio" comment="start"/>
 </project>

@@ -1,0 +1,137 @@
+// Pure synthetic live-capture regressions; no desktop/process/network access.
+import channels.liveCapture;
+import channels.capture_uia;
+import JSON;
+
+namespace channels.liveCaptureTests;
+run=function(){
+    var live=..channels.liveCapture;
+    var checks=0;
+    var check=function(condition,message){assert(condition,"live capture: "+message);checks++;}
+    var anchor="Synthetic Anchor";
+    var room="9007199254740993";
+    var otherRoom="123456789";
+    var query="sig=A%2fb+%2F&token=x%3Dy%26z&&empty=&last=%2B";
+    var url=function(id,tag,extension=".flv"){
+        return ..string.concat("https://cdn.example.test/trtc_fixture/orig_",id,"_",tag,extension,"?",query);
+    }
+    var csv=function(media,name,id){
+        return ..string.concat('\0',"telemetry,42,",media,",0,0,",name,",,",id,",0,203,0",'\0');
+    }
+    var parse=function(text,name){
+        if(name===null)name=anchor;
+        var state=live._newState(name,name,0);
+        var media=live._inspectBlock(state,text);
+        if(!media)media=live._result(state);
+        return media,state;
+    }
+    var high=url(room,"jf430");
+    var hls=url(room,"synthetic_hls",".m3u8");
+    var other=url(room,"other_codec");
+    var parsed=live._parseUrl(high);
+    check(parsed && parsed.liveId==room && parsed.id=="jf430" && parsed.format=="flv","URL room ID is exact beyond 2^53");
+    check(parsed.url==high,"URL signed query bytes are unchanged");
+    var parsedHls=live._parseUrl(hls);
+    var parsedOther=live._parseUrl(other);
+    check(parsedHls && parsedHls.format=="hls" && parsedHls.id=="synthetic_hls","five-byte .m3u8 extension is recognized");
+    check(parsedOther && parsedOther.format=="flv" && parsedOther.id=="other_codec","underscored FLV marker is recognized");
+    check(parsedHls.rank>parsed.rank,"jf430 precedes HLS");
+    check(parsedHls.rank<parsedOther.rank,"HLS precedes other tags");
+    check(live._parseUrl(..string.concat("https://cdn.example.test/live_",room,"_fixture.flv?x=1")).liveId==room,"live_ path variant");
+    check(!live._parseUrl(url("18446744073709551616","jf430")),"uint64 overflow URL rejected");
+    check(!live._parseUrl("https://cdn.example.test/other_123_fixture.flv?x=1"),"unrecognized path rejected");
+    check(!live._parseUrl(..string.concat("https://viewer@cdn.example.test/trtc_fixture/orig_",room,"_jf430.flv?x=1")),"userinfo authority rejected");
+    var signed=..string.concat(high,"&wxtoken=0123456789abcdef0123456789abcdef&txSecret=abcdef0123456789abcdef0123456789&txTime=6AFD09A4");
+    check(live._parseUrl(signed).url==signed,"known live signature bytes are preserved");
+    check(!live._parseUrl(..string.concat(high,"&wxtoken=0123456789abcdef0123456789abcdefTRAIL")),"polluted signature tail rejected");
+    check(!live._parseUrl(..string.concat(high,"&txTime=nothex00")),"nonhex signing timestamp rejected");
+    var forbidden={0;9;10;13;32;34;39;44;60;62;92;96;127;200};
+    for(i=1;#forbidden;1){
+        check(!live._parseUrl(..string.concat(high,..string.char(forbidden[i]),"suffix")),"forbidden URL byte "+forbidden[i]);
+    }
+
+    var media,state=parse(csv(high,anchor,room));
+    check(media && media.type=="live" && media.author==anchor && media.liveId==room,"CSV same-record author/room binding");
+    check(media.url==high && media.qualities[1].url==high,"CSV preserves original selected URL");
+    check(media.bestIndex==0 && ..string.slice(media.filename,-4)==".mkv","normalized output and zero-based bestIndex");
+    check(media.bindingSource=="csv","CSV source is explicit");
+    check(!parse(csv(high,"Other Synthetic Anchor",room)),"an author substring does not match the exact UI anchor");
+    check(!parse(csv(high,anchor,otherRoom)),"CSV record ID cannot be paired with another URL ID");
+    check(!parse(..string.concat('\0',high,",comment ",anchor,",",room,",tail",'\0')),"anchor in unrelated field is not a binding");
+    check(!parse(..string.concat('\0',high,'\0',anchor,",,",room,",tail",'\0')),"separate NUL records cannot be paired");
+    media=parse(..string.concat(csv(url(otherRoom,"jf430"),"Other Anchor",otherRoom),csv(high,anchor,room)));
+    check(media && media.liveId==room && #media.qualities==1,"recommendation rooms excluded");
+
+    state=live._newState(anchor,anchor,0);
+    check(!live._inspectBlock(state,..string.concat(high,'\0')) && !live._result(state),"candidate URL alone does not bind a room");
+    media=live._inspectBlock(state,csv(hls,anchor,room));
+    check(media && media.url==high && #media.qualities==2,"prior block candidate joins only after same-record binding");
+    state=live._newState(anchor,anchor,0);
+    live._inspectBlock(state,..string.concat(high,'\0'));
+    live._inspectBlock(state,..string.concat('\0',anchor,",,",room,",tail",'\0'));
+    check(!live._result(state),"CSV nickname/ID without a same-record URL does not bind cached URLs");
+    media=parse(csv(hls,anchor,room));
+    check(media && media.url==hls && #media.qualities==1,"new PID state does not inherit another PID's candidates");
+    state=live._newState(anchor,anchor,0);
+    live._inspectBlock(state,..string.concat(other,'\0',hls,'\0',high,'\0'));
+    media=live._inspectBlock(state,csv(other,anchor,room));
+    check(media && media.qualities[1].id=="jf430" && media.qualities[2].format=="hls" && media.qualities[3].id=="other_codec","deterministic quality ranking");
+    check(!..string.indexOf(media.qualities[1].label,"1080"),"labels do not invent video dimensions");
+    live._inspectBlock(state,csv(url(otherRoom,"jf430"),anchor,otherRoom));
+    check(live._result(state).liveId==room,"a later record cannot switch a bound room");
+
+    var older=..string.concat(high,"&fixture_version=old");
+    var current=..string.concat(high,"&fixture_version=current");
+    state=live._newState(anchor,anchor,0);
+    live._inspectBlock(state,..string.concat(older,'\0'));
+    media=live._inspectBlock(state,csv(current,anchor,room));
+    check(media && #media.qualities==1 && media.qualities[1].id=="jf430","same marker with multiple signatures has one unique quality ID");
+    check(media.url==current && media.qualities[1].url==current,"same-record bound URL wins over cached signature");
+
+    var max="18446744073709551615";
+    var maxUrl=url(max,"jf430");
+    var camel=..string.concat(`{"nickname":"Synthetic Anchor","liveInfo":{"liveId":`,max,`},"liveSdkInfo":{"liveCdnUrl":"`,maxUrl,`"},"liveDescription":"Synthetic live topic"}`);
+    media=parse(camel);
+    check(media && media.liveId==max && type(media.liveId)=="string","camel JSON keeps uint64 max as string");
+    check(media.url==maxUrl && media.description=="Synthetic live topic" && media.bindingSource=="json","camel JSON SDK URL and description");
+    var snake=..string.concat(`{"contact":{"nickname":"Synthetic Anchor"},"live_info":{"live_id":"`,room,`","stream_url":"`,high,`"},"object_desc":{"description":"Snake live topic"}}`);
+    media=parse(snake);
+    check(media && media.liveId==room && media.description=="Snake live topic","snake JSON nested stream URL");
+    var nested=..string.concat(`{"anchorContact":{"nickname":"Synthetic Anchor"},"liveInfo":{"liveId":"`,room,`","liveSdkInfo":{"liveCdnUrl":"`,high,`"}}}`);
+    check(parse(nested),"feed nested live SDK URL");
+    var wrapper=..string.concat(`{"profile":{"contact":{"nickname":"Synthetic Anchor"},"objectDesc":{"description":"Wrapper topic"}},"live":{"liveInfo":{"liveId":"`,room,`"},"liveSdkInfo":{"liveCdnUrl":"`,high,`"}}}`);
+    check(parse(wrapper),"explicit profile/live wrapper binding");
+    var foreign=..string.concat(`{"comment":"Synthetic Anchor","nickname":"Other Anchor","liveInfo":{"liveId":"`,room,`"},"liveSdkInfo":{"liveCdnUrl":"`,high,`"}}`);
+    check(!parse(foreign),"JSON comment cannot bind another anchor's media");
+    var unrelated=..string.concat(`{"nickname":"Synthetic Anchor","recommendations":[`,foreign,`]}`);
+    check(!parse(unrelated),"root nickname cannot bind nested recommendation SDK URL");
+    var mismatch=..string.concat(`{"nickname":"Synthetic Anchor","liveInfo":{"liveId":"`,otherRoom,`"},"liveSdkInfo":{"liveCdnUrl":"`,high,`"}}`);
+    check(!parse(mismatch),"JSON explicit room ID must match URL path ID");
+    var noLiveId=..string.concat(`{"nickname":"Synthetic Anchor","id":"`,room,`","liveSdkInfo":{"liveCdnUrl":"`,high,`"}}`);
+    check(!parse(noLiveId),"object ID is not substituted for live ID");
+    var jsonList=..string.concat(`{"recommendations":[`,foreign,`,`,snake,`]}`);
+    media=parse(jsonList);
+    check(media && media.author==anchor && media.liveId==room,"JSON array processes only matching complete object");
+    var escaped=..JSON.stringify({nickname=anchor;liveInfo={liveId=room};liveSdkInfo={liveCdnUrl=high};liveDescription='Synthetic } ] { " topic'},false,false);
+    check(parse(escaped),"balanced JSON handles escaped quotes and braces");
+
+    check(parse(..string.toUtf16(csv(high,anchor,room))),"UTF16 CSV binding");
+    check(parse(..string.concat("X",..string.toUtf16(csv(high,anchor,room)))),"odd-byte aligned UTF16 CSV binding");
+    media=parse(..string.toUtf16(camel));
+    check(media && media.liveId==max,"UTF16 JSON exact uint64 binding");
+    var count=0;var thrown=false;
+    try{live._inspectBlock(live._newState(anchor,anchor,0),csv(high,anchor,room),lambda()true);}
+    catch(e){thrown=true;}
+    check(thrown,"early cancellation interrupts parser");
+    var repeated=..string.repeat(70,..string.concat(other,'\0'));
+    thrown=false;
+    try{live._inspectBlock(live._newState(anchor,anchor,0),repeated,function(){count++;return count>3;});}
+    catch(e){thrown=true;}
+    check(thrown && count>3,"cancellation is checked during large candidate scans");
+    var absent,reason=live.run(anchor,lambda()true);
+    check(!absent && ..string.indexOf(reason,"取消"),"run returns cancellation reason without process access");
+    check(..channels.capture_uia._liveDocumentAnchor("Synthetic Anchor的直播")==anchor,"live Document suffix extracts anchor");
+    check(!..channels.capture_uia._liveDocumentAnchor("视频号"),"ordinary video Document is not live");
+    check(!..channels.capture_uia._liveDocumentAnchor("Synthetic Anchor的直播回放"),"suffix must be exact");
+    return {ok=true;checks=checks;name="channels.liveCapture synthetic regressions"};
+}
