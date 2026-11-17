@@ -1,0 +1,262 @@
+// Pure aardio 32-bit -> native 64-bit memory query adapter.
+// Only this process allocates executable memory. No target memory is written.
+// The machine-code fragment is an ABI thunk, not a capture/decrypt implementation.
+import process;
+
+namespace channels.query64;
+
+var ntdll = ..raw.loadDll("ntdll.dll");
+var queryInformation64;
+var directQuery64;
+var thunk;
+var thunkModule = ..raw.module("stdcall");
+// Namespace fields keep the executable address visibly rooted. The worker's
+// OS process teardown releases this one page; no GC callback may free code
+// while an FFI function still holds its entry address.
+bridgePointer = null;
+bridgeByteCount = 0;
+bridgeContext = null;
+var nativeQueryAddress;
+var lastFailure;
+tracePath = null;
+var trace = function(stage){
+    if(tracePath){
+        var previous=..string.load(tracePath):"";
+        ..string.save(tracePath,previous+stage+'\r\n');
+    }
+}
+
+var newMbi = function(){
+    return {
+        LONG baseAddress = ..math.size64();
+        LONG allocationBase = ..math.size64();
+        INT allocationProtect;
+        INT reserved0;
+        LONG regionSize = ..math.size64();
+        INT state;
+        INT protect;
+        INT memoryType;
+        INT reserved1;
+    };
+}
+
+var read64 = function(prcs,address,definition){
+    var value,count = prcs.readStruct(address,definition);
+    if(!value || ..tonumber(count) < ..raw.sizeof(definition)) return;
+    return value;
+}
+
+var findNativeQuery = function(){
+    var prcs = ..process(..process.getId(),0x410);
+    if(!prcs) return null,"打开自身进程失败";
+    // The host itself is x86, so process() normally selects ReadProcessMemory32.
+    // Force the SDK's supported 64-bit prototypes for this native PEB traversal.
+    prcs.ReadProcessMemory = ntdll.api("NtWow64ReadVirtualMemory64","int(pointer processHandle,LONG address,struct &buffer,LONG size,LONG &readSize)");
+    prcs.ReadProcessMemoryByString = ntdll.api("NtWow64ReadVirtualMemory64","int(pointer processHandle,LONG address,string &buffer,LONG size,LONG &readSize)");
+    var result,reason;
+    try{
+        var information = {
+            INT exitStatus; INT reserved0;
+            LONG peb = ..math.size64();
+            LONG affinity = ..math.size64();
+            INT priority; INT reserved1;
+            LONG pid = ..math.size64();
+            LONG parentPid = ..math.size64();
+        };
+        trace("self-PEB-before-query");
+        var status = queryInformation64(prcs.handle,0,information,48,null);
+        trace("self-PEB-after-query="+..tostring(status)+" peb="+..tostring(information.peb));
+        if(status < 0) error("读取原生 PEB 失败");
+        var peb = read64(prcs,information.peb+0x18,{LONG ldr = ..math.size64()});
+        if(!peb) error("读取原生加载器失败");
+        var head = peb.ldr+0x20;
+        var first = read64(prcs,head,{LONG next = ..math.size64()});
+        if(!first) error("读取原生模块链失败");
+        var node = first.next;
+        var ntdllBase;
+        for(i=1;64;1){
+            if(node == head || ..tonumber(node) == 0) break;
+            var entry = read64(prcs,node,{
+                LONG next = ..math.size64(); LONG previous = ..math.size64();
+                LONG initNext = ..math.size64(); LONG initPrevious = ..math.size64();
+                LONG moduleBase = ..math.size64(); LONG entryPoint = ..math.size64();
+                INT imageSize; INT reserved0;
+                WORD fullLength; WORD fullMaximum; INT reserved1;
+                LONG fullBuffer = ..math.size64();
+                WORD nameLength; WORD nameMaximum; INT reserved2;
+                LONG nameBuffer = ..math.size64();
+            });
+            if(!entry) break;
+            if(entry.nameLength > 0 && entry.nameLength <= 520){
+                var name = prcs.readStringUtf16(entry.nameBuffer,entry.nameLength/2);
+                if(name && ..string.lower(name)=="ntdll.dll"){
+                    ntdllBase = entry.moduleBase;
+                    break;
+                }
+            }
+            node = entry.next;
+        }
+        if(!ntdllBase) error("未找到本进程的原生 ntdll");
+        var dos = read64(prcs,ntdllBase+0x3c,{INT peOffset});
+        if(!dos || dos.peOffset < 0 || dos.peOffset > 0x100000) error("原生模块 PE 头无效");
+        // PE32+ OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].
+        var directory = read64(prcs,ntdllBase+dos.peOffset+0x88,{INT rva;INT size});
+        if(!directory || !directory.rva) error("原生模块导出目录为空");
+        var exports = read64(prcs,ntdllBase+directory.rva,{
+            INT flags;INT timestamp;WORD major;WORD minor;INT name;
+            INT ordinalBase;INT functionCount;INT nameCount;
+            INT functions;INT names;INT ordinals;
+        });
+        if(!exports || exports.nameCount > 0x20000) error("原生导出目录无效");
+        for(i=0;exports.nameCount-1;1){
+            var nameRva = read64(prcs,ntdllBase+exports.names+i*4,{INT value});
+            if(!nameRva) break;
+            var text = prcs.readString(ntdllBase+nameRva.value,64);
+            var zero = text ? ..string.indexOf(text,'\0');
+            if(zero) text = ..string.slice(text,1,zero-1);
+            if(text=="NtQueryVirtualMemory"){
+                var ordinal = read64(prcs,ntdllBase+exports.ordinals+i*2,{WORD value});
+                if(!ordinal || ordinal.value >= exports.functionCount) break;
+                var functionRva = read64(prcs,ntdllBase+exports.functions+ordinal.value*4,{INT value});
+                if(functionRva && functionRva.value){
+                    // NtQueryVirtualMemory is an exported code entry, never a forwarder here.
+                    if(functionRva.value >= directory.rva && functionRva.value < directory.rva+directory.size) error("原生查询导出为转发器");
+                    result = ntdllBase+functionRva.value;
+                }
+                break;
+            }
+        }
+        if(!result) error("未找到原生 NtQueryVirtualMemory 导出");
+        trace("native-module="+..tostring(ntdllBase)+" native-query="+..tostring(result));
+    }
+    catch(e){reason=..tostring(e);}
+    prcs.free();
+    return result,reason;
+}
+
+var initialize = function(){
+    if(thunk || directQuery64) return true;
+    if(lastFailure) return null,lastFailure;
+    try{
+        // Some Windows builds expose the direct thunk; prefer it when present.
+        if(ntdll.NtWow64QueryVirtualMemory64){
+            directQuery64 = ntdll.api("NtWow64QueryVirtualMemory64","int(pointer processHandle,LONG address,INT informationClass,struct &information,LONG length,LONG &returnLength)");
+            return true;
+        }
+        if(!ntdll.NtWow64ReadVirtualMemory64 || !ntdll.NtWow64QueryInformationProcess64) error("当前系统缺少 WOW64 64 位读取接口");
+        queryInformation64 = ntdll.api("NtWow64QueryInformationProcess64","int(pointer processHandle,INT informationClass,struct &information,INT length,pointer returnLength)");
+        var reason;
+        nativeQueryAddress,reason = findNativeQuery();
+        if(!nativeQueryAddress) error(reason:"解析本进程原生查询入口失败");
+        // stdcall int query(struct Context*): save x86 nonvolatile registers
+        // and the original SS selector in Context+4. Enter CS=0x33, preserve
+        // R12 and align native stack, and call NtQueryVirtualMemory. After
+        // returning through CS=0x23, restore SS before any pop/ret touches the
+        // compatibility stack: native syscall return can leave SS null.
+        // Context offsets: handle 0, saved SS 4, address 8, native fn 16,
+        // status 24, MEMORY_BASIC_INFORMATION64 32, returned length 80.
+        var code = ..string.unhex("558BEC5356578B750831C0668CD08946046A33E80000000083042405CB89E489F641544989E44883E4F04883EC408B0E488B56084531C04C8D4E2048C744242030000000488D46504889442428FF56108946184C89E4415CE800000000C7442404230000008304240DCB668B46048ED08B46185F5E5B5DC20400");
+        trace("bridge-bytes="+..string.hex(code));
+        if(#code!=122 || code[1]!=0x55 || code[2]!=0x8b || code[3]!=0xec) error("查询桥机器码解码校验失败："+..tostring(#code));
+        var pointer = ::Kernel32.VirtualAllocExP(-1,0,#code,0x3000,4);
+        if(!pointer) error("分配本进程查询桥失败");
+        ..raw.copy(pointer,code,#code);
+        var old = {INT value};
+        if(!::Kernel32.VirtualProtectEx(-1,pointer,#code,0x20,old)){
+            ::Kernel32.VirtualFreeEx(-1,pointer,0,0x8000);
+            error("设置本进程查询桥权限失败");
+        }
+        ::Kernel32.FlushInstructionCache(-1,pointer,#code);
+        bridgePointer = pointer;
+        bridgeByteCount = #code;
+        bridgeContext = ..raw.buffer(88);
+        thunk = thunkModule.api(..topointer(bridgePointer),"int(pointer context)");
+        if(!thunk) error("绑定本进程查询桥失败");
+        trace("bridge-ready="+..tostring(pointer));
+    }
+    catch(e){lastFailure=..tostring(e);return null,lastFailure;}
+    return true;
+}
+
+var normalizeMbi = function(value){
+    // Windows user addresses stay below 2^47 and are exactly representable by
+    // aardio's number. Convert back to LONG only at the native API boundary.
+    return {
+        baseAddress=..tonumber(value.baseAddress);
+        allocationBase=..tonumber(value.allocationBase);
+        allocationProtect=value.allocationProtect;
+        regionSize=..tonumber(value.regionSize);
+        state=value.state;protect=value.protect;memoryType=value.memoryType;
+    };
+}
+
+query = function(processHandle,address){
+    var ok,reason = initialize();
+    if(!ok) return null,reason;
+    if(directQuery64){
+        var information = newMbi();
+        var status = directQuery64(processHandle,..math.size64(address),0,information,..math.size64(48),..math.size64());
+        if(status < 0) return null,"原生内存查询结束";
+        return normalizeMbi(information);
+    }
+    if(!bridgePointer || bridgeByteCount!=122 || !bridgeContext || !thunk) return null,"本进程查询桥状态无效";
+    // The context remains rooted throughout every call. Pointer-only FFI avoids
+    // allocating/unpacking an output structure while native code uses it.
+    var prefix={
+        INT processHandle=..tonumber(processHandle);INT reserved0;
+        LONG address=..math.size64(address);
+        LONG functionAddress=..math.size64(nativeQueryAddress);
+    };
+    ..raw.copy(bridgeContext,..raw.tostring(prefix),24);
+    trace("query-before-call context="+..string.hex(..raw.tostring(bridgeContext,1,88)));
+    var status=thunk(bridgeContext);
+    var contextPointer=..raw.toPointer(bridgeContext);
+    var returned=..raw.convert(..topointer(contextPointer,80),{LONG length=..math.size64()});
+    trace("query-after-call="+..tostring(status)+" returned="+..tostring(returned.length));
+    if(status<0) return null,"原生内存查询结束";
+    if(..tonumber(returned.length)<48) return null,"原生查询返回结构不完整";
+    var information=..raw.convert(..topointer(contextPointer,32),newMbi());
+    return normalizeMbi(information);
+}
+
+// Root-owned stress validation: read-only queries of this process only.
+stressTest = function(iterations=100){
+    iterations=..math.floor(iterations);
+    if(iterations<1 || iterations>1000) return null,"查询次数须在 1～1000 内";
+    var prcs=..process(..process.getId(),0x410);
+    if(!prcs) return null,"打开自身进程失败";
+    var result,reason;
+    try{
+        for(i=1;iterations;1){
+            var information,queryError=query(prcs.handle,0x10000);
+            if(!information) error(queryError:"重复查询失败");
+            if(information.regionSize<=0 || information.baseAddress>0x10000) error("重复查询返回数据无效");
+        }
+        var address=0x10000;
+        var walked=0;
+        for(i=1;iterations;1){
+            var information,queryError=query(prcs.handle,address);
+            if(!information) error(queryError:"自身区域遍历失败");
+            var nextAddress=information.baseAddress+information.regionSize;
+            if(information.regionSize<=0 || nextAddress<=address) error("自身区域查询没有前进");
+            walked++;
+            address=nextAddress;
+            if(address>=140737488289792) break;
+        }
+        result={ok=true;sameAddressQueries=iterations;walkedRegions=walked;nextAddress=address;mbiBytes=48};
+    }
+    catch(e){reason=..tostring(e);}
+    prcs.free();
+    return result,reason;
+}
+
+// Root-owned validation should call this before scanning any target process.
+selfTest = function(){
+    var prcs = ..process(..process.getId(),0x410);
+    if(!prcs) return null,"打开自身进程失败";
+    var information,reason = query(prcs.handle,..math.size64(0x10000));
+    prcs.free();
+    if(!information) return null,reason;
+    if(information.regionSize <= 0 || information.baseAddress > 0x10000) return null,"自身查询结果无效";
+    return {ok=true;mbiBytes=48;adapter=directQuery64?"NtWow64QueryVirtualMemory64":"in-process-WOW64-ABI";baseAddress=..tostring(information.baseAddress);regionSize=..tostring(information.regionSize)};
+}

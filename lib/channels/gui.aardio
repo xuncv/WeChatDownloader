@@ -1,0 +1,167 @@
+import win.ui;
+import process;
+import fsys.dlg;
+import win.dlg.message;
+import thread.table;
+import channels.download;
+namespace channels.gui {};
+
+/*DSG{{*/
+var mainForm = win.form(text="WeChatDownloader · 纯 aardio 版 v3.0";right=959;bottom=440;max=false)
+mainForm.add(
+    help={cls="static";text="先在 PC 微信打开目标视频并播放，再获取当前视频。";left=18;top=14;right=930;bottom=36;transparent=1;z=1};
+    titleLabel={cls="static";text="标题筛选（可选）";left=18;top=46;right=143;bottom=70;transparent=1;z=2};
+    titleFilter={cls="edit";left=145;top=42;right=744;bottom=70;edge=1;z=3};
+    btnGetLink={cls="button";text="获取当前视频";left=763;top=40;right=940;bottom=74;z=4};
+    current={cls="static";text="当前视频：尚未识别";left=18;top=84;right=940;bottom=124;transparent=1;z=5};
+    edit={cls="edit";left=18;top=130;right=940;bottom=194;edge=1;multiline=1;readonly=1;vscroll=1;z=6};
+    qualityLabel={cls="static";text="下载画质";left=18;top=209;right=89;bottom=235;transparent=1;z=7};
+    quality={cls="combobox";left=94;top=205;right=514;bottom=232;mode="dropdownlist";z=8};
+    verify={cls="checkbox";text="完整解码校验（需 FFmpeg）";left=540;top=205;right=821;bottom=233;checked=1;z=9};
+    btnDownload={cls="button";text="下载并解密";left=18;top=249;right=184;bottom=285;disabled=1;z=10};
+    btnCancel={cls="button";text="取消";left=198;top=249;right=307;bottom=285;disabled=1;z=11};
+    btnOpen={cls="button";text="定位已下载文件";left=323;top=249;right=505;bottom=285;disabled=1;z=12};
+    progress={cls="progress";left=528;top=255;right=940;bottom=279;min=0;max=100;z=13};
+    status={cls="static";text="就绪；采集、算法和下载均由 aardio 实现。";left=18;top=299;right=940;bottom=321;transparent=1;z=14};
+    log={cls="edit";left=18;top=326;right=940;bottom=422;edge=1;multiline=1;readonly=1;vscroll=1;z=15}
+)
+/*}}*/
+var msg=win.dlg.message(mainForm);
+var currentMedia;
+var operation;
+var sequence=0;
+var closing=false;
+var lastOutput;
+var lastDirectory=fsys.getSpecial(0x5);
+var appendLog=function(text){
+    if(!#text)return;
+    text=string.replace(tostring(text),'\r\n','\n');
+    text=string.replace(text,'\n','\r\n');
+    mainForm.log.appendText(text+'\r\n');
+}
+var setBusy=function(busy){
+    mainForm.btnGetLink.disabled=busy;
+    mainForm.titleFilter.disabled=busy;
+    mainForm.quality.disabled=busy;
+    mainForm.verify.disabled=busy;
+    mainForm.btnDownload.disabled=busy || !currentMedia;
+    mainForm.btnCancel.disabled=!busy;
+}
+var updateUrl=function(){
+    if(!currentMedia)return;
+    var quality=currentMedia.qualities[mainForm.quality.selIndex];
+    // The download module applies only this quality selector to the raw URL.
+    mainForm.edit.text=channels.download.withQuality(currentMedia.url,quality ? quality.id : "");
+}
+mainForm.quality.onSelChange=updateUrl;
+var finishOperation=function(kind,data,info,failure,cancelled){
+    operation=null;
+    if(cancelled)mainForm.status.text="任务已取消。";
+    elseif(failure){
+        appendLog("错误："+tostring(failure));
+        mainForm.status.text="操作未完成，请查看下方日志。";
+        if(kind=="capture")mainForm.current.text="当前视频：未识别；可填写准确标题后重试。";
+    }
+    elseif(kind=="capture"){
+        currentMedia=data;
+        var labels={};
+        for(i=1;#data.qualities;1)table.push(labels,data.qualities[i].label);
+        mainForm.quality.items=labels;
+        mainForm.quality.selIndex=(data.bestIndex:0)+1;
+        mainForm.current.text="当前视频："+data.description;
+        mainForm.status.text="识别完成，地址与解密参数已就绪。";
+        updateUrl();
+    }
+    else{
+        lastOutput=data;
+        mainForm.btnOpen.disabled=false;
+        mainForm.progress.pos=100;
+        mainForm.status.text=info.fullDecodeVerified ? "下载完成，完整视频校验通过。" : "下载完成，已执行文件头检查。";
+    }
+    setBusy(false);
+    if(closing)mainForm.close();
+}
+var startOperation=function(kind,args){
+    if(operation)return;
+    sequence++;
+    var cancelName="channels-"+process.getId()+"-"+sequence;
+    thread.set(cancelName,false);
+    var logName=cancelName+"-log";
+    var resultName=cancelName+"-result";
+    var progressName=cancelName+"-progress";
+    thread.set(resultName,null);thread.set(progressName,0);
+    operation={cancelName=cancelName;kind=kind;resultName=resultName;progressName=progressName;queue=thread.table(logName,true)};
+    mainForm.progress.pos=0;
+    mainForm.status.text=kind=="capture" ? "正在识别当前视频……" : "正在下载并解密……";
+    setBusy(true);
+    operation.handle=thread.create(function(cancelName,logName,resultName,progressName,kind,args){
+        var result,info,failure;
+        try{
+            import thread.table;
+            var queue=thread.table(logName);
+            import channels.capture;
+            import channels.download;
+            var cancelCheck=function(){return thread.get(cancelName);}
+            var logCallback=function(line){queue.push(tostring(line));}
+            var progressCallback=function(percent){thread.set(progressName,percent);}
+            if(kind=="capture"){
+                var reason;
+                result,reason=channels.capture.run(args.title,cancelCheck,logCallback);
+                if(!result)error(reason:"未取得媒体参数");
+            }
+            else result,info=channels.download.run(args.media,args.output,args.spec,args.verify,cancelCheck,logCallback,progressCallback);
+        }
+        catch(e){failure=tostring(e);}
+        thread.set(resultName,{done=true;data=result;info=info;failure=failure;cancelled=!!thread.get(cancelName)});
+    },cancelName,logName,resultName,progressName,kind,args);
+}
+mainForm.setInterval(function(){
+    if(!operation)return;
+    var op=operation;
+    for(i=1;200){
+        if(!op.queue.length)break;
+        var line=op.queue.shift();
+        if(line!==null)appendLog(line);
+    }
+    var percent=thread.get(op.progressName);
+    if(percent!==null)mainForm.progress.pos=percent;
+    var state=thread.get(op.resultName);
+    if(thread.stillActive(op.handle))return;
+    raw.closeHandle(op.handle);
+    if(!state || !state.done)state={failure="工作线程已结束，请重新获取视频。";cancelled=!!thread.get(op.cancelName)};
+    thread.set(op.cancelName,null);thread.set(op.resultName,null);thread.set(op.progressName,null);
+    op.queue.clear();
+    finishOperation(op.kind,state.data,state.info,state.failure,state.cancelled);
+},100);
+
+var requestCancel=function(){
+    if(!operation)return;
+    thread.set(operation.cancelName,true);
+    mainForm.btnCancel.disabled=true;
+    mainForm.status.text="正在取消任务……";
+}
+mainForm.btnCancel.oncommand=requestCancel;
+mainForm.btnGetLink.oncommand=function(){
+    if(operation)return;
+    currentMedia=null;
+    mainForm.edit.text="";
+    mainForm.current.text="当前视频：正在识别";
+    mainForm.quality.items={};
+    mainForm.log.text="";
+    mainForm.btnDownload.disabled=true;
+    startOperation("capture",{title=string.trim(mainForm.titleFilter.text)});
+}
+mainForm.btnDownload.oncommand=function(){
+    if(operation || !currentMedia)return;
+    var quality=currentMedia.qualities[mainForm.quality.selIndex];
+    var output=fsys.dlg.save("MP4 视频|*.mp4|","保存解密后的视频",lastDirectory,mainForm.hwnd,0x8,currentMedia.filename:"视频号.mp4");
+    if(!output)return;
+    if(io.exist(output)){msg.warn("该文件已存在，请选择新的文件名。");return;}
+    lastDirectory=io.splitpath(output).dir;
+    appendLog("开始下载……");
+    startOperation("download",{media=currentMedia;output=output;spec=quality ? quality.id : "";verify=mainForm.verify.checked});
+}
+mainForm.btnOpen.oncommand=function(){if(lastOutput && io.exist(lastOutput))process.exploreSelect(lastOutput);}
+mainForm.onClose=function(){if(operation){closing=true;requestCancel();return false;}}
+channels.gui.form=mainForm;
+mainForm.show();

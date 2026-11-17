@@ -1,0 +1,45 @@
+import channels.capture;
+import JSON;
+namespace channels.captureTests;
+run=function(){
+var capture=..channels.capture;
+var JSON=..JSON;
+var passed=0;
+var check=function(condition,message){assert(condition,message);passed++;}
+
+var camel=`{"id":18446744073709551615,"contact":{"nickname":"Fixture author"},"objectDesc":{"description":"Fixture target #one","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","urlToken":"&token=fixture","decodeKey":18446744073709551615,"videoPlayLen":11,"spec":[{"fileFormat":"low","width":576,"height":1024,"codingFormat":"h264","levelOrder":200,"videoBitrate":500},{"fileFormat":"high","width":720,"height":1280,"codingFormat":"h264","levelOrder":100,"videoBitrate":900}]}]}}`;
+var normalized=capture._findInText(camel,"Fixture target");
+if(!normalized){
+    var protected=capture._protectIntegerFields(camel);
+    var decoded,parseError=JSON.tryParse(protected);
+    var direct=decoded ? capture._findObject(decoded,"Fixture target") : null;
+    error(JSON.stringify({source=protected;parsed=decoded;parseError=parseError;direct=direct;position=..string.indexOf(camel,"Fixture target")},true,false));
+}
+check(normalized && normalized.decodeKey=="18446744073709551615","camelCase uint64 decodeKey precision");
+check(normalized.url=="https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture&token=fixture","signed suffix binding");
+check(normalized.duration==11 && normalized.bestIndex==2 && #normalized.qualities==3,"camelCase qualities and zero-based bestIndex");
+check(normalized.qualities[3].id=="high" && normalized.qualities[3].width==720,"highest quality fields");
+var protected=capture._protectIntegerFields(camel);
+var direct=capture._findObject(JSON.tryParse(protected),"Fixture target");
+check(direct && direct.author=="Fixture author" && direct.id=="18446744073709551615","same full-object author and id");
+
+var snake=`{"object_desc":{"description":"Fixture snake #two","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","url_token":"&token=fixture","decode_key":"18446744073709551615","video_play_len":17,"spec":[{"file_format":"high","width":720,"height":1280,"coding_format":"h265","level_order":100,"video_bitrate":900}]}]}}`;
+normalized=capture._findInText("unrelated-prefix"+snake+"unrelated-suffix","Fixture snake");
+check(normalized && normalized.decodeKey=="18446744073709551615","snake_case decode_key");
+check(normalized.duration==17 && normalized.bestIndex==1 && normalized.qualities[2].bitrate==900,"snake_case duration and quality");
+
+var mixed=`{"objectDesc":{"description":"Fixture mixed","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","url_token":"&token=fixture","decodeKey":"9007199254740993","video_play_len":23}]}}`;
+normalized=capture._findInText(mixed,"Fixture mixed");
+check(normalized && normalized.decodeKey=="9007199254740993" && normalized.duration==23,"mixed naming fields");
+
+var unrelated=`{"comment":"Fixture target","object_desc":{"description":"Different media","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","decode_key":"1"}]}}`;
+check(!capture._findInText(unrelated,"Fixture target"),"do not bind comment title to another media record");
+var bad=`{"description":"Fixture overflow","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","decode_key":"18446744073709551616"}]}`;
+check(!capture._findInText(bad,"Fixture overflow"),"uint64 overflow rejected");
+var braces=`{"description":"Fixture braces } ] { \\\" quoted","media":[{"url":"https://finder.video.qq.com/fixture/stodownload?encfilekey=fixture","decode_key":"0"}]}`;
+check(capture._findInText(braces,"Fixture braces"),"balanced scanner ignores escaped quotes and braces in JSON strings");
+check(!capture._findInText(snake,"Fixture snake",lambda()true),"cancel check interrupts parser");
+
+return {passed=passed;synthetic=true};
+
+}

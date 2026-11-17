@@ -1,0 +1,394 @@
+// Current-video capture implemented in aardio using Windows APIs and native COM.
+// run(title,cancelCheck,logCallback) -> normalized media, or null,message.
+// cancelCheck returns true to stop; logCallback receives a complete log line.
+// No client files/credentials are read and no target process memory is written.
+import process;
+import winex;
+import JSON;
+import channels.query64;
+import channels.capture_uia;
+
+namespace channels.capture;
+
+var field = function(object,name){
+    if(type(object)!="table") return;
+    var value = object[[name]];
+    if(value!==null && (type(value)!="string" || #value)) return value;
+    var snake = {};
+    for(i=1;#name;1){
+        var ch = name[i];
+        if(ch>=65 && ch<=90) ..table.push(snake,"_"+..string.char(ch+32));
+        else ..table.push(snake,..string.char(ch));
+    }
+    return object[[..string.join(snake)]];
+}
+
+var scalarText = function(value){
+    if(type(value)=="string") return value;
+    if(..math.isSize64(value)) return ..tostring(value);
+    if(type(value)=="number") return ..math.stringify(value,0);
+    return "";
+}
+
+var uint64Text = function(value){
+    var text = scalarText(value);
+    if(!#text || !..string.match(text,"^\d+$")) return;
+    text = ..string.trimLeft(text,"0");
+    if(!#text) text="0";
+    if(#text>20 || (#text==20 && text>"18446744073709551615")) return;
+    return text;
+}
+
+var filename = function(description){
+    var stop = ..string.indexOf(description,"#");
+    var title = stop ? ..string.slice(description,1,stop-1) : description;
+    title = ..string.trim(title);
+    var parts = {};
+    for(i=1;#title;1){
+        var ch = title[i];
+        if(ch<32 || ..string.indexOf(`<>:"/\|?*`,..string.char(ch))) ..table.push(parts,"_");
+        else ..table.push(parts,..string.char(ch));
+    }
+    title = ..string.slice(..string.join(parts),1,64,true);
+    title = ..string.trim(title," .");
+    if(!#title) title="视频";
+    return "视频号_"+title+".mp4";
+}
+
+var buildMedia = function(object,title){
+    var descriptionObject = field(object,"objectDesc");
+    if(type(descriptionObject)!="table") descriptionObject=object;
+    var description = descriptionObject[["description"]];
+    if(type(description)!="string" || !..string.indexOf(description,title)) return;
+    var mediaList = descriptionObject[["media"]];
+    if(type(mediaList)!="table") return;
+    for(i,media in mediaList){
+        if(type(media)!="table") continue;
+        var key = uint64Text(field(media,"decodeKey"));
+        var base = media[["url"]];
+        if(!key || type(base)!="string") continue;
+        var token = field(media,"urlToken");
+        if(type(token)!="string") token="";
+        var url = base+token;
+        if(!..string.indexOf(url,"stodownload") || !..string.indexOf(url,"encfilekey=")) continue;
+        var author = "";
+        var contact = object[["contact"]];
+        if(type(contact)=="table") author=scalarText(contact[["nickname"]]);
+        var result = {
+            url=url; decodeKey=key; description=description; author=author;
+            id=scalarText(object[["id"]]);
+            duration=..tonumber(field(media,"videoPlayLen")):0;
+            rendererPid=0; filename=filename(description);
+            qualities={ {id="";label="默认播放画质";width=0;height=0;rank=0;bitrate=0} };
+            bestIndex=0;
+        };
+        var bestRank,bestRate = 0x7fffffff,-1;
+        var specs = media[["spec"]];
+        if(type(specs)=="table"){
+            for(j,spec in specs){
+                if(type(spec)!="table") continue;
+                var id = scalarText(field(spec,"fileFormat"));
+                if(!#id || #id>40 || !..string.match(id,"^[\w-]+$")) continue;
+                var width,height = ..tonumber(spec[["width"]]):0,..tonumber(spec[["height"]]):0;
+                var rank,bitrate = ..tonumber(field(spec,"levelOrder")):0,..tonumber(field(spec,"videoBitrate")):0;
+                var coding = ..string.upper(scalarText(field(spec,"codingFormat")));
+                ..table.push(result.qualities,{
+                    id=id;label=..tostring(width)+"×"+..tostring(height)+" · "+coding+" · "+id;
+                    width=width;height=height;rank=rank;bitrate=bitrate;
+                });
+                if(rank>0 && (rank<bestRank || (rank==bestRank && bitrate>bestRate))){
+                    bestRank=rank;bestRate=bitrate;result.bestIndex=#result.qualities-1;
+                }
+            }
+        }
+        return result;
+    }
+}
+
+var findObject;
+findObject = function(value,title,depth=0){
+    if(type(value)!="table" || depth>32) return;
+    var result = buildMedia(value,title);
+    if(result) return result;
+    for(k,child in value){
+        if(type(child)=="table"){
+            result=findObject(child,title,depth+1);
+            if(result) return result;
+        }
+    }
+}
+
+// Quote exact integer tokens for ids and decode keys before any JSON numeric
+// conversion. This also protects uint64-max on SDKs with older JSON parsers.
+var protectIntegerFields = function(text){
+    var parts = {};
+    var begin=1;
+    var i=1;
+    while(i<=#text){
+        if(text[i]!=34){i++;continue;}
+        var start=i;
+        i++;
+        while(i<=#text){
+            if(text[i]==92){i+=2;continue;}
+            if(text[i]==34) break;
+            i++;
+        }
+        var finish=i;
+        if(finish>#text) break;
+        var name=..string.slice(text,start+1,finish-1);
+        var after=finish+1;
+        while(after<=#text && ..string.indexOf(' \r\n\t',..string.char(text[after]))) after++;
+        if((name=="decodeKey" || name=="decode_key" || name=="id") && text[after]==58){
+            after++;
+            while(after<=#text && ..string.indexOf(' \r\n\t',..string.char(text[after]))) after++;
+            var numberStart=after;
+            while(after<=#text && text[after]>=48 && text[after]<=57) after++;
+            if(after>numberStart && (text[after]==44 || text[after]==125 || text[after]==93 || ..string.indexOf(' \r\n\t',..string.char(text[after])))){
+                ..table.push(parts,..string.slice(text,begin,numberStart-1));
+                ..table.push(parts,'"'+..string.slice(text,numberStart,after-1)+'"');
+                begin=after;i=after;
+                continue;
+            }
+        }
+        i=finish+1;
+    }
+    if(begin==1) return text;
+    ..table.push(parts,..string.slice(text,begin));
+    return ..string.join(parts);
+}
+
+// Matching braces are counted only outside JSON strings. Garbage/NUL outside
+// strings rejects a candidate; a complete media object is never assembled from
+// adjacent unrelated strings or paired with an arbitrary nearby key.
+var balancedEnd = function(text,start,maxBytes=1048576){
+    var stack={};
+    var quoted=false;
+    var escaped=false;
+    var limit=..math.min(#text,start+maxBytes-1);
+    for(i=start;limit;1){
+        var ch=text[i];
+        if(quoted){
+            if(escaped) escaped=false;
+            elseif(ch==92) escaped=true;
+            elseif(ch==34) quoted=false;
+            elseif(ch<32) return;
+        }
+        else{
+            if(ch==34) quoted=true;
+            elseif(ch==123 || ch==91) ..table.push(stack,ch);
+            elseif(ch==125 || ch==93){
+                var expected=(ch==125)?123:91;
+                if(!#stack || stack[#stack]!=expected) return;
+                ..table.remove(stack,#stack);
+                if(!#stack) return i;
+            }
+            elseif(ch==0) return;
+        }
+    }
+}
+
+var findInText = function(text,title,cancelCheck){
+    if(type(text)!="string" || !#title) return;
+    var needles={title};
+    var escaped=..JSON.stringify(title,false,true);
+    if(escaped){escaped=..string.slice(escaped,2,-2);if(escaped!=title) ..table.push(needles,escaped);}
+    var tried={};
+    for(n,needle in needles){
+        var offset=1;
+        for(attempt=1;40;1){
+            if(cancelCheck && cancelCheck()) return null,"任务已取消";
+            var pos=..string.indexOf(text,needle,offset);
+            if(!pos) break;
+            offset=pos+#needle;
+            var left=..math.max(1,pos-160000);
+            var starts={};
+            for(j=pos;left;-1){
+                if(text[j]==123){..table.push(starts,j);if(#starts>=1500) break;}
+            }
+            for(k,start in starts){
+                if(k%32==0 && cancelCheck && cancelCheck()) return null,"任务已取消";
+                if(tried[start]) continue;
+                tried[start]=true;
+                var finish=balancedEnd(text,start);
+                if(!finish || finish<pos+#needle-1) continue;
+                var candidate=protectIntegerFields(..string.slice(text,start,finish));
+                var value=..JSON.tryParse(candidate);
+                if(type(value)!="table") continue;
+                var media=findObject(value,title);
+                if(media) return media;
+            }
+        }
+    }
+}
+
+var processTree = function(){
+    var result={};
+    var next,close=..process.each();
+    var entry;
+    while(true){
+        entry=next(entry);
+        if(!entry) break;
+        result[entry.th32ProcessID]={pid=entry.th32ProcessID;parent=entry.th32ParentProcessID;name=..string.lower(entry.szExeFile)};
+    }
+    close();
+    return result;
+}
+
+var playerWindows = function(processes){
+    var result={};
+    for(hwnd,caption,threadId,pid in ..winex.each()){
+        var p=processes[pid];
+        if(!p || (p.name!="wechatappex.exe" && p.name!="wechat.exe")) continue;
+        if(!::User32.IsWindowVisible(hwnd)) continue;
+        var className=..win.getClass(hwnd);
+        if(className!="Chrome_WidgetWin_0" && className!="FinderFeedWebWnd") continue;
+        var bounds=..win.getRect(hwnd,true);
+        if(!bounds || bounds.left < -10000 || bounds.right-bounds.left<400 || bounds.bottom-bounds.top<200) continue;
+        ..table.push(result,{hwnd=hwnd;pid=pid;bounds=bounds;className=className});
+    }
+    return result;
+}
+
+var scanProcess = function(pid,title,cancelCheck){
+    var prcs=..process(pid,0x410);
+    if(!prcs) return null,"打开播放进程失败";
+    // Pointer-only I/O keeps the destination and byte count buffers stable
+    // across native calls, matching the query adapter's validated fixed buffer.
+    var native=..raw.loadDll("ntdll.dll");
+    var readMemory64=native.api("NtWow64ReadVirtualMemory64","int(pointer processHandle,LONG address,pointer buffer,LONG size,pointer readSize)");
+    var result,reason;
+    try{
+        var address=0x10000;
+        var maximum=140737488289792;
+        var step=1048576;
+        var overlap=262144;
+        var readBuffer=..raw.buffer(step+overlap);
+        var readSizeBuffer=..raw.buffer(8);
+        var readSizeZero='\0\0\0\0\0\0\0\0';
+        var wideNeedle=..string.toUtf16(title);
+        var escaped=..JSON.stringify(title,false,true);
+        escaped=escaped? ..string.slice(escaped,2,-2) : title;
+        var wideEscaped=..string.toUtf16(escaped);
+        var scanned=0;
+        while(address<maximum){
+            if(cancelCheck && cancelCheck()) error("任务已取消");
+            var information,queryError=..channels.query64.query(prcs.handle,address);
+            if(!information){if(address==0x10000) reason=queryError;break;}
+            var nextAddress=information.baseAddress+information.regionSize;
+            if(information.regionSize<=0 || nextAddress<=address) break;
+            if(information.state==0x1000 && (information.memoryType==0x20000 || information.memoryType==0x40000)
+                && !(information.protect & 0x101) && (information.protect & 0xee)){
+                var offset=0;
+                while(offset<information.regionSize){
+                    if(cancelCheck && cancelCheck()) error("任务已取消");
+                    var remain=information.regionSize-offset;
+                    var count=..tonumber(remain>step+overlap ? step+overlap : remain);
+                    ..raw.copy(readSizeBuffer,readSizeZero,8);
+                    var readStatus=readMemory64(prcs.handle,..math.size64(information.baseAddress+offset),readBuffer,..math.size64(count),readSizeBuffer);
+                    var readSize=..raw.convert(readSizeBuffer,{LONG length=..math.size64()});
+                    var readCount=..tonumber(readSize.length):0;
+                    if(readCount<0 || readCount>count) error("原生读取返回长度无效");
+                    var data=readCount>0 ? ..raw.tostring(readBuffer,1,readCount) : null;
+                    if(data && readCount>0){
+                        scanned+=readCount;
+                        if(scanned>2147483648) error("已达到单进程读取上限");
+                        if(..string.indexOf(data,title) || ..string.indexOf(data,escaped)) result=findInText(data,title,cancelCheck);
+                        if(!result){
+                            var hit=..string.indexOf(data,wideNeedle) || ..string.indexOf(data,wideEscaped);
+                            if(hit){
+                                var start=(hit%2==0)?2:1;
+                                var bytes=..string.slice(data,start);
+                                if(#bytes%2) bytes=..string.slice(bytes,1,-2);
+                                var utf8=..string.fromUtf16(bytes,65001,#bytes/2);
+                                if(utf8) result=findInText(utf8,title,cancelCheck);
+                            }
+                        }
+                        if(result){result.rendererPid=pid;break;}
+                    }
+                    offset=offset+step;
+                }
+            }
+            if(result) break;
+            address=nextAddress;
+        }
+    }
+    catch(e){reason=..tostring(e);}
+    prcs.free();
+    return result,reason;
+}
+
+run = function(title,cancelCheck,logCallback){
+    title=type(title)=="string" ? ..string.trim(title) : "";
+    var log=function(line){if(logCallback) logCallback(line);}
+    if(cancelCheck && cancelCheck()) return null,"任务已取消";
+    var processes=processTree();
+    var windows=playerWindows(processes);
+    var selected;
+    var author="";
+    var exactTitle=#title>0;
+    for(i,window in windows){
+        if(cancelCheck && cancelCheck()) return null,"任务已取消";
+        // Exact-title mode intentionally bypasses UIA; a closed or differently
+        // exposed page still uses the WeChat-owned browser-tree fallback below.
+        if(exactTitle){
+            if(window.className=="FinderFeedWebWnd" && !selected) selected=window;
+            continue;
+        }
+        var visible=..channels.capture_uia.inspect(window.hwnd,window.bounds,cancelCheck);
+        if(visible && visible.isChannels){
+            if(!selected) selected=window;
+            if(!exactTitle && #visible.title){title=visible.title;author=visible.author;selected=window;break;}
+        }
+        elseif(window.className=="FinderFeedWebWnd" && !selected){selected=window;}
+    }
+    if(!#title) return null,"请先在 PC 微信打开目标视频并播放；也可以填写准确标题后重试";
+    title=..string.trimRight(..string.slice(title,1,32,true),"… .\r\n");
+    if(!#title) return null,"请输入视频的一段独特标题";
+    log("正在识别："+title);
+    // With explicit title and a closed player, restrict to WeChat-owned browser
+    // host trees. This preserves the documented exact-title cache fallback.
+    var roots={};
+    if(selected) roots[selected.pid]=true;
+    elseif(exactTitle){
+        for(pid,p in processes){
+            var parent=processes[p.parent];
+            if(p.name=="wechatappex.exe" && parent && (parent.name=="weixin.exe" || parent.name=="wechat.exe")) roots[pid]=true;
+        }
+    }
+    if(!..table.next(roots)) return null,"未找到视频号播放窗口，请打开目标视频后重试";
+    var descendants={};
+    for(pid,yes in roots) descendants[pid]=true;
+    for(pass=1;8;1){
+        var added=false;
+        for(pid,p in processes){
+            if(descendants[p.parent] && !descendants[pid]){descendants[pid]=true;added=true;}
+        }
+        if(!added) break;
+    }
+    var candidates={};
+    for(pid,p in processes){if(descendants[pid] && p.name=="wechatappex.exe") ..table.push(candidates,pid);}
+    ..table.sort(candidates);
+    if(!#candidates) return null,"未找到视频号渲染进程，请重开视频号页面";
+    var selfCheck,selfError=..channels.query64.selfTest();
+    if(!selfCheck) return null,selfError;
+    log("正在读取播放信息……");
+    var failures={};
+    for(i,pid in candidates){
+        if(cancelCheck && cancelCheck()) return null,"任务已取消";
+        var media,reason=scanProcess(pid,title,cancelCheck);
+        if(media){
+            if(!#media.author) media.author=author;
+            log("识别成功："+media.description+"（"+..tostring(media.duration)+" 秒，"+..tostring(#media.qualities)+" 种画质）");
+            return media;
+        }
+        if(reason=="任务已取消" || (cancelCheck && cancelCheck())) return null,"任务已取消";
+        if(reason) ..table.push(failures,reason);
+    }
+    return null,"未找到与标题匹配且带 decodeKey/decode_key 的媒体记录；请播放几秒后重试，或填写更准确的标题";
+}
+
+// Pure synthetic test hooks, not part of the GUI contract.
+_findInText=findInText;
+_findObject=findObject;
+_field=field;
+_protectIntegerFields=protectIntegerFields;

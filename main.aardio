@@ -1,58 +1,64 @@
-import win.ui;
-import process
-import winex
-import win.dlg.message
-import inet.downBox
-import fsys.dlg
-
-/*DSG{{*/
-mainForm = win.form(text="WeChatDownloader";right=959;bottom=135;max=false)
-mainForm.add(
-btnDownload={cls="button";text="下载视频";left=177;top=91;right=317;bottom=123;z=3};
-btnGetLink={cls="button";text="获取视频地址";left=17;top=91;right=157;bottom=123;z=2};
-edit={cls="edit";left=17;top=14;right=942;bottom=82;edge=1;multiline=1;z=1}
-)
-/*}}*/
-
-msg = win.dlg.message()
-getLink = function(){
-	var pHwnd,tid,pid = winex.find("FinderFeedWebWnd","视频号")
-	if(!pHwnd){
-		msg.warn("未找到视频号浏览器，请先打开视频")
-		return false; 
-	}
-	if(pHwnd){
-		for hwnd,title,threadId,processId in winex.each(, ,pHwnd) { 	
-			prcs = process( processId )
-			for( addr,len,str,i,j,pattern,protect,mtype
-				in prcs.eachQuery(  , ,"https\://finder\.video\.qq\.com\/251\/20302\/\S+\z" ) ){
-				s = string.match(str,"(https\://finder\.video\.qq\.com\/251\/20302\/\S+)\z")
-				return string.str(s); 
-			}
-			prcs.free();
-		}		
-	}
+// All application logic lives in aardio modules embedded by the official IDE.
+// Optional command-line checks exercise the same modules as the GUI.
+import JSON;
+if(_ARGV.selftest){
+    import channels.selftest;
+    var report=channels.selftest.run(_ARGV.selftest);
+    var exitCode=1;
+    if(report.ok)exitCode=0;
+    ::Kernel32.api("ExitProcess","void(INT)")(exitCode);
+    return;
 }
-
-mainForm.btnGetLink.oncommand = function(id,event){
-	var url = getLink()
-	if(url){
-		mainForm.edit.text = url
-	}
+if(_ARGV.fixture){
+    var report;
+    try{
+        import channels.downloadIntegrationTests;
+        report=channels.downloadIntegrationTests.run(_ARGV.fixture,_ARGV.output);
+    }
+    catch(e){report={ok=false;exception=tostring(e)};}
+    JSON.save(_ARGV.result,report,true,false);
+    var exitCode=1;
+    if(report.ok)exitCode=0;
+    ::Kernel32.api("ExitProcess","void(INT)")(exitCode);
+    return;
 }
-mainForm.btnDownload.oncommand = function(id,event){
-	var url = mainForm.edit.text
-	if(#url and inet.url.is(url,0x0/*_URLIS_URL*/)){
-		var info = inet.url.split(url)
-		var name = string.match( info.path,"\/(\w+)$" ) + ".mp4"
-		var dir = fsys.dlg.save(".mp4","设置下载目录","./",,,name)
-		if(dir){
-			dBox = inet.downBox(mainForm,"downloader",3000)
-			var path = dBox.download(url,dir)
-			process.exploreSelect(path)
-		}
-	}
+if(_ARGV.inspect){
+    import win;
+    import channels.capture_uia;
+    channels.capture_uia.debug=true;
+    var bounds=win.getRect(tonumber(_ARGV.inspect));
+    var result,reason=channels.capture_uia.inspect(tonumber(_ARGV.inspect),bounds);
+    JSON.save(_ARGV.result,{result=result;reason=reason;bounds=bounds},true,false);
+    return;
 }
-
-mainForm.show();
+if(_ARGV.capture || _ARGV.metadata){
+    var report={logs={}};
+    try{
+        import channels.download;
+        var media;
+        if(_ARGV.capture){
+            import channels.capture;
+            var reason;
+            media,reason=channels.capture.run(_ARGV.title:"",null,function(line){table.push(report.logs,tostring(line));});
+            if(!media)error(reason:"未找到媒体参数");
+            JSON.save(_ARGV.capture,media,true,false);
+        }
+        else media=JSON.load(_ARGV.metadata);
+        report.description=media.description;
+        report.qualities=media.qualities;
+        report.bestIndex=media.bestIndex;
+        if(_ARGV.output){
+            var path,info=channels.download.run(media,_ARGV.output,_ARGV.spec:"",_ARGV.verify!="false",null,function(line){table.push(report.logs,tostring(line));});
+            report.output=path;report.download=info;
+        }
+        report.ok=true;
+    }
+    catch(e){report.exception=tostring(e);report.ok=false;}
+    if(_ARGV.result)JSON.save(_ARGV.result,report,true,false);
+    var exitCode=1;
+    if(report.ok)exitCode=0;
+    ::Kernel32.api("ExitProcess","void(INT)")(exitCode);
+    return;
+}
+import channels.gui;
 return win.loopMessage();

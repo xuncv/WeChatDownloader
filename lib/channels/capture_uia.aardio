@@ -1,0 +1,138 @@
+// Minimal native COM subset used only to read the visible Channels document.
+// This SDK does not ship com.UIAutomation; Windows' UIAutomationCore is used
+// directly through com.interface, with no .NET or external process.
+import com.interface;
+
+namespace com.interface {
+
+class ChannelsUIAutomation {
+    ctor(){ this = ..com.interface.IUnknown(); };
+    ptr CompareElements;
+    ptr CompareRuntimeIds;
+    ptr GetRootElement;
+    ptr ElementFromHandle = "int(INT hwnd,pointer &element)";
+    ptr ElementFromPoint;
+    ptr GetFocusedElement;
+    ptr GetRootElementBuildCache;
+    ptr ElementFromHandleBuildCache;
+    ptr ElementFromPointBuildCache;
+    ptr GetFocusedElementBuildCache;
+    ptr CreateTreeWalker;
+    ptr get_ControlViewWalker;
+    ptr get_ContentViewWalker;
+    ptr get_RawViewWalker;
+    ptr get_RawViewCondition;
+    ptr get_ControlViewCondition;
+    ptr get_ContentViewCondition;
+    ptr CreateCacheRequest;
+    ptr CreateTrueCondition = "int(pointer &condition)";
+}
+ChannelsUIAutomation.IID = "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}";
+
+class ChannelsUIElement {
+    ctor(){ this = ..com.interface.IUnknown(); };
+    ptr SetFocus;
+    ptr GetRuntimeId;
+    ptr FindFirst;
+    ptr FindAll = "int(INT scope,pointer condition,pointer &elements)";
+    ptr FindFirstBuildCache;
+    ptr FindAllBuildCache;
+    ptr BuildUpdatedCache;
+    ptr GetCurrentPropertyValue = "int(INT propertyId,pointer value)";
+}
+ChannelsUIElement.IID = "{D22108AA-8AC5-49A5-837B-37BBB3D7591E}";
+
+class ChannelsUIElementArray {
+    ctor(){ this = ..com.interface.IUnknown(); };
+    ptr get_Length = "int(INT &length)";
+    ptr GetElement = "int(INT index,pointer &element)";
+}
+ChannelsUIElementArray.IID = "{14314595-B4BC-4055-95F2-58F2E42C9855}";
+}
+
+namespace channels.capture_uia;
+
+debug = false;
+
+var property = function(element,id){
+    var value = ..com.Variant();
+    var hr = element.GetCurrentPropertyValue(id,value);
+    if(hr < 0) return;
+    return value.value;
+}
+
+inspect = function(hwnd,bounds,cancelCheck){
+    var automation,root,condition,array;
+    var result,reason;
+    try{
+        automation = ..com.interface.create("{FF48DBA4-60EF-4201-AA87-54103EEF594E}",..com.interface.ChannelsUIAutomation);
+        var hr,pointer = automation.ElementFromHandle(hwnd);
+        if(hr < 0 || !pointer) error("读取播放窗口失败");
+        root = ..com.interface(pointer,..com.interface.ChannelsUIElement);
+        ..com.Release(pointer);
+        hr,condition = automation.CreateTrueCondition();
+        if(hr < 0 || !condition) error("创建可访问性条件失败");
+        hr,pointer = root.FindAll(4,condition);
+        if(hr < 0 || !pointer) error("读取可访问性元素失败");
+        array = ..com.interface(pointer,..com.interface.ChannelsUIElementArray);
+        ..com.Release(pointer);
+        var count;
+        hr,count = array.get_Length(0);
+        if(hr < 0) error("读取元素数量失败");
+        count = ..math.min(count,2000);
+        var isChannels = false;
+        var items = {};
+        var debugItems = {};
+        for(i=0;count-1;1){
+            if(i%32==0 && cancelCheck && cancelCheck()) error("任务已取消");
+            hr,pointer = array.GetElement(i);
+            if(hr < 0 || !pointer) continue;
+            var element = ..com.interface(pointer,..com.interface.ChannelsUIElement);
+            ..com.Release(pointer);
+            try{
+                var controlType = property(element,30003);
+                var name = property(element,30005);
+                if(controlType==50030 && name=="视频号") isChannels = true;
+                if(controlType==50020 && type(name)=="string" && #name){
+                    var offscreen = property(element,30022);
+                    var rect = property(element,30001);
+                    var hidden=(offscreen===true) || (type(offscreen)=="number" && offscreen!=0);
+                    var usable=!hidden;
+                    var top=0;
+                    if(debug && #debugItems<5){
+                        var diagnostic={name=name;offscreen=offscreen;offscreenType=type(offscreen);rectType=type(rect);rectText=..tostring(rect)};
+                        if(type(rect)=="table") diagnostic.rectLength=#rect;
+                        ..table.push(debugItems,diagnostic);
+                    }
+                    if(usable && type(rect)=="table" && #rect>=4
+                        && type(rect[1])=="number" && type(rect[2])=="number"
+                        && type(rect[3])=="number" && type(rect[4])=="number"){
+                        var left,width,height = rect[1],rect[3],rect[4];
+                        top=rect[2];
+                        usable=width>0 && height>0 && left<bounds.right && top<bounds.bottom
+                            && left+width>bounds.left && top+height>bounds.top;
+                    }
+                    if(usable) ..table.push(items,{name=name;top=top});
+                }
+            }
+            ..com.Release(element);
+        }
+        if(!isChannels) error("当前浏览窗口不是视频号页面");
+        result = {isChannels=true;title="";author=""};
+        if(debug) result.debug={nodeCount=count;visibleTextCount=#items;texts=debugItems};
+        for(i=1;#items;1){
+            var name = items[i].name;
+            if(#name>=12 && ..tonumber(name)===null){
+                result.title = name;
+                if(items[i+1] && ..string.len(items[i+1].name)<40) result.author = items[i+1].name;
+                break;
+            }
+        }
+    }
+    catch(e){reason=..tostring(e);}
+    if(array) ..com.Release(array);
+    if(condition) ..com.Release(condition);
+    if(root) ..com.Release(root);
+    if(automation) ..com.Release(automation);
+    return result,reason;
+}

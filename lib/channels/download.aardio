@@ -1,0 +1,286 @@
+// Pure aardio streamed download / ISAAC64 prefix decryption.
+// Call from a worker thread. Only optional FFmpeg is an external runtime.
+import inet.whttp;
+import inet.url;
+import fsys;
+import fsys.file;
+import process.popen;
+import channels.isaac64;
+
+namespace channels.download {
+    var chunkSize = 65536;
+    var maxEncLen = 4194304;
+    var defaultEncLen = 131072;
+    var moveNoReplace = ::Kernel32.api("MoveFileExW","bool(ustring,ustring,INT)");
+    var checkedCancel = function(cancelCheck){
+        if(cancelCheck && cancelCheck()) error("任务已取消。",2);
+    }
+    var emit = function(callback,text){if(callback) callback(text);}
+    var decimalInteger = function(text,label,minimum,maximum){
+        if(type(text)!="string" || !..string.match(text,"^\d+$")) error(label+"不是合法整数",2);
+        var n = tonumber(text);
+        if(n===null || n<minimum || n>maximum || n!=..math.floor(n)) error(label+"超出支持范围",2);
+        return n;
+    }
+    var checkKey = function(key){
+        if(type(key)!="string") error("decodeKey 须为精确的十进制字符串",2);
+        key = ..string.trim(key);
+        if(!..string.match(key,"^\d+$")) error("decodeKey 须为十进制 uint64 字符串",2);
+        key = ..string.replace(key,"^0+","");
+        if(!#key) key="0";
+        if(#key>20 || (#key==20 && ..string.cmp(key,"18446744073709551615")>0)) error("decodeKey 超出 uint64 范围",2);
+        return key;
+    }
+    // Public focused-test helpers. Unrelated query bytes are never re-encoded.
+    withQuality = function(rawUrl,spec){
+        if(type(rawUrl)!="string" || !#rawUrl) error("缺少媒体 URL",2);
+        if(spec===null || spec==="") return rawUrl;
+        if(type(spec)!="string" || #spec>40 || !..string.match(spec,"^[A-Za-z0-9_\-]+$")) error("画质标识格式错误",2);
+        var fragment="";
+        var hash=..string.indexOf(rawUrl,"#");
+        if(hash){fragment=..string.slice(rawUrl,hash,-1,false);rawUrl=..string.slice(rawUrl,1,hash-1,false);}
+        var question=..string.indexOf(rawUrl,"?");
+        if(!question) return rawUrl+"?X-snsvideoflag="+spec+fragment;
+        var base=..string.slice(rawUrl,1,question,false);
+        var query=..string.slice(rawUrl,question+1,-1,false);
+        var parts=..string.splitLiteral(query,"&");
+        var replaced=false;
+        for(i,piece in parts){
+            var equal=..string.indexOf(piece,"=");
+            var name=piece;
+            if(equal) name=..string.slice(piece,1,equal-1,false);
+            if(..string.lower(name)=="x-snsvideoflag"){
+                parts[i]="X-snsvideoflag="+spec;replaced=true;
+            }
+        }
+        if(!replaced){
+            if(#query) return base+query+"&X-snsvideoflag="+spec+fragment;
+            return base+"X-snsvideoflag="+spec+fragment;
+        }
+        return base+..string.join(parts,"&")+fragment;
+    }
+    validFTYP = function(data){
+        if(type(data)!="string" || #data<16 || ..string.slice(data,5,8,false)!="ftyp") return false;
+        var size=data[1]*16777216+data[2]*65536+data[3]*256+data[4];
+        return size>=16 && size<=512 && size%4==0;
+    }
+    checkLength = function(expected,received){
+        if(expected!==null && expected!=received) error("文件长度不一致：期望 "+expected+" 字节，实际 "+received+" 字节",2);
+        return true;
+    }
+    validateResponse = function(status,encoding,encFlag,lengthText,encText,overrideEncLen){
+        if(status!=200) error("媒体请求返回 HTTP "+tostring(status)+"；需完整 200 响应，签名过期时重新获取 URL",2);
+        if(#encoding && ..string.lower(..string.trim(encoding))!="identity") error("响应存在内容编码，未按媒体原始字节处理",2);
+        if(encFlag && ..string.trim(encFlag)=="0") error("媒体响应标记为未加密，停止重复解密",2);
+        var expected;
+        if(#lengthText) expected=decimalInteger(..string.trim(lengthText),"Content-Length",0,9007199254740991);
+        var encLen=defaultEncLen;
+        if(overrideEncLen!==null){
+            if(type(overrideEncLen)!="number" || overrideEncLen<1 || overrideEncLen>maxEncLen || overrideEncLen!=..math.floor(overrideEncLen)) error("加密段长度须在 1～4194304 字节内",2);
+            encLen=overrideEncLen;
+        }
+        elseif(#encText) encLen=decimalInteger(..string.trim(encText),"X-enclen",1,maxEncLen);
+        return expected,encLen;
+    }
+    var hasHttpControl = function(text){
+        for(i=1;#text){
+            var byteValue=text[i];
+            if(byteValue==0 || byteValue==10 || byteValue==13) return true;
+        }
+        return false;
+    }
+    var validateUrl = function(url){
+        if(type(url)!="string" || hasHttpControl(url)) error("媒体 URL 格式错误",2);
+        var parsed=..inet.url.split(url);
+        if(!parsed || !#parsed.host || (..string.lower(parsed.scheme)!="http" && ..string.lower(parsed.scheme)!="https") || #parsed.user || #parsed.password) error("请提供完整的 HTTP/HTTPS 媒体 URL",2);
+        return parsed;
+    }
+    var findFFmpeg = function(){
+        var path=..string.getenv("PATH"):"";
+        var pathEntries=..string.splitLiteral(path,";");
+        for(i,dir in pathEntries){
+            dir=..string.trim(dir);
+            if(..string.left(dir,1)==='"' && ..string.right(dir,1)==='"') dir=..string.slice(dir,2,-2,false);
+            if(#dir){
+                var file=..io.joinpath(dir,"ffmpeg.exe");
+                if(..io.exist(file) && !(::Kernel32.GetFileAttributesW(file)&0x10)) return ..io.fullpath(file);
+            }
+        }
+        error("完整解码校验需要 FFmpeg；请加入 PATH，或取消完整校验复选框。",2);
+    }
+    var verifyFile = function(path,cancelCheck,logCallback){
+        var child;
+        var failure;
+        try{
+            checkedCancel(cancelCheck);
+            var ffmpeg=findFFmpeg();
+            emit(logCallback,"正在进行全片解码验证……");
+            var spawnError;
+            child,spawnError=..process.popen(ffmpeg,{"-nostdin";"-v";"error";"-xerror";"-i";path;"-map";"0:v?";"-map";"0:a?";"-f";"null";"-"},{waitInputTimeout=0;showWindow=0});
+            if(!child) error("启动 FFmpeg 失败："+tostring(spawnError),2);
+            child.codepage=65001;
+            child.writeClose();
+            var logs="";
+            while(true){
+                checkedCancel(cancelCheck);
+                var out,err=child.peek(0);
+                if(#err && #logs<2000) logs+=..string.left(err,2000-#logs);
+                if(child.process.waitOne(100)){
+                    var out,err=child.peek(0);
+                    if(#err && #logs<2000) logs+=..string.left(err,2000-#logs);
+                    var exitCode=child.process.getExitCode();
+                    if(exitCode!==0) error("全片解码验证失败（退出代码 "+tostring(exitCode)+"）："+logs,2);
+                    break;
+                }
+            }
+            checkedCancel(cancelCheck);
+        }
+        catch(e){failure=e;}
+        if(child){
+            if(failure && child.process && child.process.stillActive()) child.terminate();
+            else child.close();
+        }
+        if(failure) error(failure,2);
+        return true;
+    }
+    var writeAll = function(file,data){
+        if(!#data) return;
+        var count=file.writeBuffer(data,#data);
+        if(count!=#data) error("写入临时文件失败或长度不足",2);
+    }
+    // Returns absolute path, {bytes,encLen,verification,fullDecodeVerified,quality}.
+    // aardio has no finally keyword: cleanup follows the catch on every path.
+    run = function(media,outPath,spec,verify,cancelCheck,logCallback,progressCallback){
+        if(type(media)!="table") error("媒体参数须为表",2);
+        if(type(outPath)!="string" || !#outPath) error("请选择新建的 MP4 文件",2);
+        var key=checkKey(media.decodeKey);
+        var url=withQuality(media.url,spec);
+        validateUrl(url);
+        outPath=..io.fullpath(outPath);
+        if(..io.exist(outPath)) error("目标文件已存在，请选择新的文件名。",2);
+        if(verify===null) verify=true;
+        var http,file,tempPath,failure,result;
+        var published=false;
+        try{
+            checkedCancel(cancelCheck);
+            var dir=..io.splitpath(outPath).dir;
+            if(!..io.exist(dir) && !..fsys.createDir(dir)) error("创建输出目录失败",2);
+            http=..inet.whttp("Mozilla/5.0 channels-aardio/1.0");
+            http.securityFlagIgnoreUnknownCa=false;
+            http.securityFlagIgnoreCertCnInvalid=false;
+            http.securityFlagIgnoreCertDateInvalid=false;
+            http.securityFlagIgnoreWrongUsage=false;
+            http.securityFlagIgnoreRevocation=false;
+            // Built-in handler retries SendRequest once; all ignore flags remain false.
+            http.setTimeouts(15000,15000,15000,10000);
+            var headers={};
+            if(media.headers){
+                for(name,value in media.headers){
+                    if(type(name)!="string" || !#name || type(value)!="string" || hasHttpControl(name) || ..string.indexOf(name,":") || hasHttpControl(value)) error("媒体请求头格式错误",2);
+                    var lower=..string.lower(name);
+                    if(lower=="range" || lower=="if-range") error("完整下载请移除 Range/If-Range 请求头",2);
+                    if(lower!="accept-encoding" && lower!="user-agent") headers[name]=value;
+                }
+            }
+            headers["Accept-Encoding"]="identity";
+            headers["User-Agent"]="Mozilla/5.0 channels-aardio/1.0";
+            emit(logCallback,"正在下载并解密……");
+            var redirects=0;
+            while(true){
+                checkedCancel(cancelCheck);
+                var ok,requestError=http.beginRequest(url,"GET",null,null,0x2000C0/*NO_AUTO_REDIRECT|ESCAPE_DISABLE|ESCAPE_DISABLE_QUERY*/);
+                if(!ok) error("媒体请求初始化失败："+tostring(requestError),2);
+                http.setHeaders(headers);
+                var ok,status,requestCode=http.send();
+                checkedCancel(cancelCheck);
+                if(!ok) error("媒体请求失败："+tostring(status),2);
+                if(status==301 || status==302 || status==303 || status==307 || status==308){
+                    redirects++;
+                    if(redirects>=10) error("媒体重定向次数过多",2);
+                    var location=http.readHeader("Location:");
+                    if(!#location) error("媒体重定向缺少 Location",2);
+                    var nextUrl=..inet.url.joinpath(url,location);
+                    var previous=validateUrl(url);
+                    var next=validateUrl(nextUrl);
+                    if(..string.lower(previous.host)!=..string.lower(next.host) || previous.port!=next.port || previous.scheme!=next.scheme){
+                        for(name,value in headers){
+                            var lower=..string.lower(name);
+                            if(lower=="cookie" || lower=="authorization") headers[name]=null;
+                        }
+                    }
+                    http.endRequest();
+                    http.defaultHeaders=null;
+                    url=nextUrl;
+                }
+                else break;
+            }
+            var expected,encLen=validateResponse(http.statusCode,http.readHeader("Content-Encoding:"),http.readHeader("X-encflag:"),http.readHeader("Content-Length:"),http.readHeader("X-enclen:"),media.encLen);
+            var received=0;
+            var prefix="";
+            var prefixWritten=false;
+            var lastPercent=-1;
+            for(attempt=1;20){
+                var candidate=..io.joinpath(dir,".channels-"+..string.random(24)+".part");
+                file=..fsys.file(candidate,0x40000000,0,1,0x80); // Exclusive CREATE_NEW.
+                if(file){tempPath=candidate;break;}
+            }
+            if(!file) error("创建同目录临时文件失败",2);
+            if(progressCallback) progressCallback(expected ? 0 : null,0,expected);
+            var finishPrefix=function(){
+                if(#prefix<16) error("媒体数据过短",2);
+                if(validFTYP(prefix)) error("输入已具有明文 MP4 文件头，停止重复解密",2);
+                checkedCancel(cancelCheck);
+                var clear=..channels.isaac64.decrypt(prefix,key,#prefix);
+                checkedCancel(cancelCheck);
+                if(#clear!=#prefix || !validFTYP(clear)) error("解密后未出现合法 ftyp：检查 decodeKey 或媒体加密格式",2);
+                writeAll(file,clear);
+                prefix="";
+                prefixWritten=true;
+            }
+            while(true){
+                checkedCancel(cancelCheck);
+                var data,readSize,readCode=http.read(chunkSize);
+                checkedCancel(cancelCheck);
+                if(data===null){
+                    if(http.lastReadErrCode || readCode) error("下载中断："+tostring(readSize),2);
+                    break;
+                }
+                if(!#data) break;
+                received+=#data;
+                if(expected!==null && received>expected) error("响应字节数超过 Content-Length",2);
+                if(!prefixWritten){
+                    var take=..math.min(encLen-#prefix,#data);
+                    prefix=..string.concat(prefix,..string.slice(data,1,take,false));
+                    if(#prefix==encLen) finishPrefix();
+                    if(take<#data) writeAll(file,..string.slice(data,take+1,-1,false));
+                }
+                else writeAll(file,data);
+                if(progressCallback){
+                    var percent;
+                    if(expected && expected>0) percent=..math.min(99,..math.floor(received*100/expected));
+                    if(percent===null || percent!=lastPercent){progressCallback(percent,received,expected);lastPercent=percent;}
+                }
+            }
+            checkLength(expected,received);
+            if(!prefixWritten) finishPrefix();
+            if(!file.flush()) error("刷新临时文件失败",2);
+            file.close();file=null;
+            http.close();http=null;
+            emit(logCallback,"算法解密完成："+received+" 字节，加密段 "+encLen+" 字节。");
+            if(verify) verifyFile(tempPath,cancelCheck,logCallback);
+            checkedCancel(cancelCheck);
+            if(!moveNoReplace(tempPath,outPath,8/*WRITE_THROUGH, no replace or copy*/)) error("发布输出失败；目标须不存在，且目录应可写（系统代码 "+::Kernel32.GetLastError()+"）",2);
+            published=true;
+            result={bytes=received;encLen=encLen;verification=verify ? "full" : "header";fullDecodeVerified=!!verify;quality=spec:"";path=outPath};
+        }
+        catch(e){failure=e;}
+        if(file) file.close();
+        if(http) http.close();
+        if(tempPath && !published) ..io.remove(tempPath);
+        if(failure) error(failure,2);
+        if(progressCallback) progressCallback(100,result.bytes,result.bytes);
+        emit(logCallback,"已保存："+outPath);
+        emit(logCallback,verify ? "全片解码验证通过。" : "文件头和下载长度检查通过。");
+        return outPath,result;
+    }
+}

@@ -1,0 +1,57 @@
+import JSON;
+import crypt;
+import fsys;
+import channels.isaac64;
+import channels.query64;
+import channels.downloadTests;
+
+namespace channels.selftest;
+run = function(output){
+    output=..io.fullpath(output);
+    ..fsys.createDir(output);
+    var report={vectors={};started=true};
+    try{
+        var vectors={
+            {"0";"e1662af3b7e59867c919ad19055fc8cecea2b154d37e1459b2f96d1da14cef1f"};
+            {"1";"39d98f5b25cc52f0996f7ef9e1022156cb029901be6a11ebbdd7469c6ffd5839"};
+            {"2145623499";"aa9963992e1bbd5a72749c838420a5110391f60864b6267d6351a97d2ae7c9ba"};
+            {"9007199254740993";"520917d54d3d8d27ec1fcd34479f0942376bbd4979039bf9315b22c9987149f1"};
+            {"18446744073709551615";"5afbffd76305e81467f97c6370fa07916e9b197611bf5c357a854eb92a6354a1"}
+        };
+        for(i,v in vectors){
+            var tick=..time.tick();
+            var data=..channels.isaac64.keystream(v[1],131072);
+            var hash=..string.lower(..crypt.sha256(data));
+            var match=hash==v[2];
+            ..table.push(report.vectors,{key=v[1];length=#data;sha256=hash;match=match;milliseconds=..time.tick()-tick});
+            if(!match)error("腾讯 WASM 密钥流不一致："+v[1]);
+        }
+        var source=..string.repeat(131072,"a")+"UNCHANGED_TAIL";
+        var encrypted=..channels.isaac64.decrypt(source,"18446744073709551615",131072);
+        report.roundtrip=..channels.isaac64.decrypt(encrypted,"18446744073709551615",131072)==source;
+        report.tailPreserved=..string.slice(encrypted,131073)=="UNCHANGED_TAIL";
+        if(!report.roundtrip || !report.tailPreserved)error("前缀解密回归失败");
+        var rejected=0;
+        for(i,key in {"18446744073709551616";"1.5";"-1";""}){
+            try{..channels.isaac64.parseKey(key);}
+            catch(e){rejected++;}
+        }
+        report.invalidKeysRejected=rejected==4;
+        ..JSON.save(..io.joinpath(output,"selftest.json"),report,true,false);
+        ..channels.query64.tracePath=..io.joinpath(output,"query-stage.txt");
+        var ok,reason=..channels.query64.selfTest();
+        if(!ok)error(reason:"自身内存查询失败");
+        report.memoryQuery=ok;
+        ..channels.query64.tracePath=null;
+        var stressReason;
+        report.memoryStress,stressReason=..channels.query64.stressTest(1000);
+        if(!report.memoryStress || !report.memoryStress.ok)error(stressReason:"连续内存查询失败");
+        import channels.captureTests;
+        report.capture=..channels.captureTests.run();
+        report.download=..channels.downloadTests.run();
+        report.ok=report.invalidKeysRejected && report.download.ok && report.capture.passed==12;
+    }
+    catch(e){report.exception=tostring(e);report.ok=false;}
+    ..JSON.save(..io.joinpath(output,"selftest.json"),report,true,false);
+    return report;
+}

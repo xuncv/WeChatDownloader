@@ -1,0 +1,43 @@
+// Offline regressions. Root runs/compiles this harness; no separate compiler process.
+import channels.download;
+
+var checks=0;
+var expect=function(condition,message){
+    if(!condition) error("download regression: "+message,2);
+    checks++;
+}
+var mustThrow=function(fn,message){
+    var thrown=false;
+    try{fn();}catch(e){thrown=true;}
+    expect(thrown,message);
+}
+var d=channels.download;
+var raw="https://finder.video.qq.com/251/20302/stodownload?encfilekey=A%2fb%2FC+Z&token=x%3Dy%26z&&sig=a%2Bz=&X-snsvideoflag=old#fragment";
+expect(d.withQuality(raw,"xWT111")=="https://finder.video.qq.com/251/20302/stodownload?encfilekey=A%2fb%2FC+Z&token=x%3Dy%26z&&sig=a%2Bz=&X-snsvideoflag=xWT111#fragment","signed query was re-encoded");
+expect(d.withQuality("https://a.test/v?sig=%2f+%3D&","xWT111")=="https://a.test/v?sig=%2f+%3D&&X-snsvideoflag=xWT111","empty trailing query part changed");
+expect(d.withQuality("https://a.test/v?x-SNSvideoflag=a&sig=%2F&X-snsvideoflag=b","new")=="https://a.test/v?X-snsvideoflag=new&sig=%2F&X-snsvideoflag=new","duplicate quality keys differ from verified semantics");
+expect(d.withQuality("https://a.test/v?","xWT111")=="https://a.test/v?X-snsvideoflag=xWT111","empty query");
+expect(d.withQuality(raw,"")==raw,"empty quality mutated URL");
+mustThrow(function(){d.withQuality(raw,"xWT111&token=changed");},"quality injection accepted");
+mustThrow(function(){d.withQuality(raw,"xWT111\nInjected");},"newline quality accepted");
+var expected,encLen=d.validateResponse(200,"identity","1","4000000",null,null);
+expect(expected==4000000 && encLen==131072,"default encrypted prefix length");
+expected,encLen=d.validateResponse(200,null,null,null,"65536",null);
+expect(expected===null && encLen==65536,"X-enclen/unknown content length");
+expected,encLen=d.validateResponse(200,null,null,"0",null,null);
+expect(expected==0,"zero Content-Length must not be unknown");
+mustThrow(function(){d.validateResponse(206,null,null,"100","16",null);},"partial HTTP 206 accepted");
+mustThrow(function(){d.validateResponse(200,"gzip",null,"100","16",null);},"compressed media accepted");
+mustThrow(function(){d.validateResponse(200,null,"0","100","16",null);},"unencrypted media accepted");
+mustThrow(function(){d.validateResponse(200,null,"1","abc","16",null);},"malformed content length accepted");
+mustThrow(function(){d.validateResponse(200,null,"1","100","0",null);},"zero encrypted length accepted");
+mustThrow(function(){d.validateResponse(200,null,"1","100","4194305",null);},"unbounded encrypted length accepted");
+mustThrow(function(){d.checkLength(120,100);},"truncated transfer accepted");
+expect(d.checkLength(120,120),"exact length mismatch");
+expect(d.checkLength(null,120),"missing length should use connection EOF");
+var ftyp='\x00\x00\x00\x18ftypisom\x00\x00\x00\x00';
+expect(d.validFTYP(ftyp),"valid ftyp rejected");
+expect(!d.validFTYP('ftyp\x00\x00\x00\x18isom\x00\x00\x00\x00'),"wrong box offset accepted");
+expect(!d.validFTYP('abcdftypisom\x00\x00\x00\x00'),"invalid ftyp size accepted");
+expect(!d.validFTYP('123456789012345'),"short data accepted");
+return {ok=true;checks=checks;name="channels.download offline regressions"};

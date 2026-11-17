@@ -1,0 +1,80 @@
+// Development-only synthetic streaming regressions. Start tests/download-fixture-server.py
+// in the root test session, then call run("http://127.0.0.1:18763",freshOutputDirectory).
+import channels.download;
+import fsys;
+import fsys.file;
+
+namespace channels.downloadIntegrationTests {
+    run=function(baseUrl,outputDir){
+        baseUrl=baseUrl:"http://127.0.0.1:18763";
+        if(!#outputDir) error("Provide an empty test output directory",2);
+        outputDir=..io.fullpath(outputDir);
+        if(!..io.exist(outputDir)) ..fsys.createDir(outputDir);
+        var prefix='\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp4212345678';
+        var byteValues={};
+        for(i=0;255) ..table.push(byteValues,..string.char(i));
+        var one=..string.join(byteValues);
+        if(#one!=256) error("Synthetic fixture alphabet length must be 256; actual="+#one,2);
+        var tailParts={};
+        for(i=1;256) ..table.push(tailParts,one);
+        ..table.push(tailParts,'unchanged-tail\x00\xff');
+        var tail=..string.join(tailParts);
+        if(#tail!=65552) error("Synthetic fixture tail length must be 65552; actual="+#tail,2);
+        var expected=..string.concat(prefix,tail);
+        if(#expected!=65584) error("Synthetic fixture total length must be 65584; actual="+#expected,2);
+        var rows={};
+        var pass=function(name,extra){
+            var row=extra:{};row.name=name;row.ok=true;..table.push(rows,row);
+        }
+        for(i,endpoint in {"ok";"quality";"redirect";"chunked"}){
+            var path=..io.joinpath(outputDir,endpoint+".mp4");
+            var url=baseUrl+"/"+endpoint;
+            if(endpoint=="quality") url+="?sig=A%2fb+%2F&token=x%3Dy%26z&&empty=&X-snsvideoflag=old";
+            var progresses={};
+            var out,info=..channels.download.run({url=url;decodeKey="1"},path,"xWT111",false,null,null,function(percent,received,total){
+                if(percent!==null) ..table.push(progresses,percent);
+            });
+            var file=..fsys.file(out,"r");
+            if(!file) error("Open successful output failed: "+endpoint,2);
+            var actualBuffer=..raw.buffer(#expected+1);
+            var actualSize=file.readBuffer(actualBuffer,#actualBuffer);file.close();
+            if(actualSize===null) error("Synthetic output binary read failed: "+endpoint,2);
+            var actual=..raw.tostring(actualBuffer,1,actualSize);
+            if(actual!==expected){
+                var mismatch=0;
+                for(pos=1;..math.min(#actual,#expected)){
+                    if(actual[pos]!=expected[pos]){mismatch=pos;break;}
+                }
+                error("Synthetic plaintext/preserved tail mismatch: "+endpoint+" actual="+#actual+" expected="+#expected+" firstDifference="+mismatch,2);
+            }
+            if(info.bytes!=#expected || info.encLen!=32 || info.verification!="header" || info.fullDecodeVerified) error("Synthetic verification metadata mismatch: "+endpoint,2);
+            if(progresses[#progresses]!=100) error("Final progress missing: "+endpoint,2);
+            pass(endpoint,{bytes=info.bytes;encLen=info.encLen;tailExact=true});
+        }
+        for(i,endpoint in {"partial";"truncated";"bad-encoding";"clear";"short";"invalid-enclen";"wrong-key";"cancel"}){
+            var path=..io.joinpath(outputDir,endpoint+".mp4");
+            if(..io.exist(path)) error("Test output already exists: "+path,2);
+            var actualEndpoint=endpoint=="wrong-key" ? "ok" : endpoint;
+            var key=endpoint=="wrong-key" ? "2" : "1";
+            var count=0;
+            var cancel=function(){count++;return endpoint=="cancel" && count>16;}
+            var caught;
+            try{..channels.download.run({url=baseUrl+"/"+actualEndpoint;decodeKey=key},path,null,false,cancel);}
+            catch(e){caught=tostring(e);}
+            if(!caught) error("Expected synthetic failure did not throw: "+endpoint,2);
+            if(..io.exist(path)) error("Failure published an output: "+endpoint,2);
+            pass(endpoint,{threw=true;message=caught});
+        }
+        var existing=..io.joinpath(outputDir,"existing.mp4");
+        var f=..fsys.file(existing,0x40000000,0,1,0x80);
+        if(!f) error("Create existing-output fixture failed",2);
+        f.write("original-file-bytes");f.close();
+        var caught;
+        try{..channels.download.run({url=baseUrl+"/ok";decodeKey="1"},existing,null,false);}
+        catch(e){caught=tostring(e);}
+        var f=..fsys.file(existing,"r");var original=f.read(100);f.close();
+        if(!caught || original!=="original-file-bytes") error("Existing output was not preserved",2);
+        pass("existing-output",{originalPreserved=true});
+        return {ok=true;checks=#rows;results=rows;outputDir=outputDir};
+    }
+}
